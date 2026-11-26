@@ -34,7 +34,7 @@ def solve(input: SolverInput, *, check_expected_values: bool = False) -> SolverO
     return results
 
 
-@unittest.skip('too long')
+#@unittest.skip('too long')
 class RealProblems(unittest.TestCase):
     """
 
@@ -65,5 +65,26 @@ class RealProblems(unittest.TestCase):
         from pathlib import Path
 
         filepath = Path("tests") / "real_problem_files" / "provo_2025.json"
+        input = SolverInput.from_json(filepath)
+        results = solve(input)
+
+    def test_price_2023(self):
+        from pathlib import Path
+
+        filepath = Path("tests") / "real_problem_files" / "price_2023.json"
+        input = SolverInput.from_json(filepath)
+        results = solve(input)
+
+    def test_fremont_2023(self):
+        from pathlib import Path
+
+        filepath = Path("tests") / "real_problem_files" / "fremont_2023.json"
+        input = SolverInput.from_json(filepath)
+        results = solve(input)
+
+    def test_cottonwood_2023(self):
+        from pathlib import Path
+
+        filepath = Path("tests") / "real_problem_files" / "cottonwood_2023.json"
         input = SolverInput.from_json(filepath)
         results = solve(input)

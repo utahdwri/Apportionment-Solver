@@ -1807,17 +1807,61 @@ class D_PrioritySeries(unittest.TestCase):
 
     def test_2(self):
         """
-        This is a case that should be solved in two iterations:
+        This should be solved in these steps:
 
-        1st: TRXN-2 gets 0.5 proportion, resulting in 3.75,
-             TRXN-5 gets 0.3 proportion, resulting in 2.25
-             TRXN-6 gets 0.2 proportion, resulting in 1.5
+        1)  TRXN_1 and TRXN_4 are at the same level and have the same priority and the
+            same rate limit, so water available at their priority should be divided
+            between them 50:50 inasmuch as possible. It is possible for both to take
+            5 cfs without violating any constraint, and that is the maximum possible
+            allocation because there is no remaining diversion beyond that.
 
-        2nd: TRXN-3 should be increased with 0.5 proportion from zero to 1.25
-             TRXN-6 should be increased with 0.5 proportion from 1.5 to 2.75
+            So:
+            TRXN_1 = 5
+            TRXN_4 = 5
 
-        This test checks if during the 2nd iteration TRXN-6 is properly increased
-        from its starting, non-zero value.
+        2)  TRXN_2, TRXN_5, and TRXN_6 are at the same sublevel and have the same
+            priority, so water should be divided between them in proportion to their
+            rate limits:
+            TRXN_2: 4 /14 = 0.2857
+            TRXN_5: 6 /14 = 0.4285
+            TRXN_6: 4 /14 = 0.2857
+
+            and subject to their constraints:
+            TRXN_2 + TRXN_5 <= 6 [Measurement at A]
+            TRXN_3 + TRXN_6 <= 4 [Measurement at B]
+            TRXN_2 + TRXN_3 <= 5 [Group limit]
+            TRXN_5 + TRXN_6 <= 5 [Group limit]
+
+            So:
+            (0.7142)x <= 6            -->   x <= 8.4010
+            (0.2857)x + TRXN_3 <= 4   -->   x <=14.0001
+            (0.2857)x + TRXN_3 <= 5   -->   x <=17.5008
+            (0.7142)x <= 5            -->   x <= 7.0008   * this one governs
+
+            So:
+            TRXN_2 = 0.2857 * (7.0008) = 2.000
+            TRXN_5 = 0.4285 * (7.0008) = 3.000
+            TRXN_6 = 0.2857 * (7.0008) = 2.000
+
+        3)  We've maximize TRXN_5 and TRXN_6. Can TRXN_2 increase more? Yes, TRXN_2
+            can increase by 1 cfs until it is limited by the equation for the
+            Measurement at A:
+            TRXN_2 + TRXN_5 <= 6
+
+            So:
+            TRXN_2 = 2.000 + 1.00 = 3.000
+
+            No all of the children priority level 10 variables are maxed.
+
+        4)  Now maximize TRXN_3. There is 2 cfs remaining (in the Meas at B equation
+            and the Group limit equation).
+
+            So the final allocations are:
+            TRXN_2 = 3.000
+            TRXN_3 = 2.000
+            TRXN_5 = 3.000
+            TRXN_6 = 2.000
+
         """
         input = SolverInput(
             beg_date='2000-01-01',
@@ -2163,6 +2207,90 @@ class E_SharedTrxnLimits(unittest.TestCase):
         shared-cfs allocations to remain flexble until after the parent-level
         allocations have been completed -- that locking in incremental child
         allocations can prevent us from getting to the optimal solution.
+
+        Here's what happens if we try to fix the child variables while the parent-level
+        variables are in progress:
+
+            WR_123, WR_234, and WR_345 all have priority of 1 so they need to be solved
+            together proportionally until that is no longer possible. Here are the
+            ratios:
+            WR_123: 10/45 = 0.2222
+            WR_234: 20/45 = 0.4444
+            WR_345: 15/45 = 0.3333
+
+            If we break WR_345 into its two equal-subpriority pieces up front:
+            WR_123:   0.2222
+            WR_234:   0.4444
+            WR_345_1: 0.1666
+            WR_345_2: 0.1666
+
+            Then we can substitute these ratios into the governing equations:
+            WR_123 + WR_345_1 <= 20     (Measured diversion to DIV-1)
+            WR_234 + WR_345_2 <= 20     (Measured diversion to DIV-2)
+            WR_345_1 + WR_345_2 = 15    (Group limit)
+            WR_123 <= 10                (wr limit)
+            WR_234 <= 20                (wr limit)
+
+            (0.2222)x + (0.1666)x <= 20     -->     x <= 51.4285
+            (0.4444)x + (0.1666)x <= 20     -->     x <= 32.7272 * governs
+            (0.1666)x + (0.1666)x = 15      -->     x <= 45.0000
+            (0.2222)x <= 10                 -->     x <= 45.0000
+            (0.4444)x <= 20                 -->     x <= 45.0000
+
+            WR_123:   0.2222 * (32.7272) =  7.2727
+            WR_234:   0.4444 * (32.7272) = 14.5454
+            WR_345_1: 0.1666 * (32.7272) =  5.4545
+            WR_345_2: 0.1666 * (32.7272) =  5.4545
+
+            Now WR_234 and WR_345_2 have been fully maximized, and what remains is
+            to finish maximizing WR_123 and WR_345_1. The next governing equation is
+            the water right limit for WR_123, and that is reached after allocating
+            another 4.7730 cfs between these two:
+
+            WR_123:    7.2727 + (0.5714)*4.7730 = 10.0000
+            WR_345_1:  5.4545 + (0.4286)*4.7730 =  7.5000
+
+            Now only WR_345_1 is unmaximized. It can be increased up to 9.5455 before
+            the group limit is reached. So the final allocations are:
+            WR_123:    10.0000
+            WR_234:    14.5454
+            WR_345_1:   9.5454
+            WR_345_2:   5.4545
+
+            Although 20 cfs were measured to DIV-1, we were only able to allocate
+            19.5455, suggesting there was 0.5 cfs of unauthorized diversion!
+
+
+        But if we keep the children variables flexible until after the parent variables
+        have been finalized we get a different answer that is able to allocate the full
+        diversion amounts:
+
+            WR_123, WR_234, and WR_345 all have priority of 1 so they need to be solved
+            together proportionally until that is no longer possible. Here are the
+            ratios:
+            WR_123: 10/45 = 0.2222
+            WR_234: 20/45 = 0.4444
+            WR_345: 15/45 = 0.3333
+
+            The first step is to determine how much water can feasibly be shared between
+            these variables in this proportion. The answer is ALL of the 40 cfs:
+            WR_123 = 0.2222*(40) =  8.8888
+            WR_234 = 0.4444*(40) = 17.7777
+            WR_345 = 0.3333*(40) = 13.3333
+
+            Next, we partition WR_345 among its children. Because the children have
+            equal-subpriorities, they recieve a 50:50 split inasmuch as it is feasible.
+            But an equal division is only feasible up to the 20cfs measured diversion
+            at DIV-2, so:
+            WR_345_1 = 11.1111
+            WR_345_2 =  2.2222
+
+            and in summary:
+            WR_123   =  8.8888
+            WR_234   = 17.7777
+            WR_345_1 = 11.1111
+            WR_345_2 =  2.2222
+
         """
         input = SolverInput(
             beg_date='2000-01-01',
@@ -3125,6 +3253,108 @@ class L_CompileOptions(unittest.TestCase):
         )
 
         solve(input, options=options, check_expected_values=True)
+
+
+
+class TestGroupUnwind(unittest.TestCase):
+    def test_group_unwind_with_mixed_child_flows(self):
+        """
+        Added 10/9/2026.
+
+
+        How I expect the solver to solve this:
+
+        These are the constraints:
+
+        TRXN_1 = GROUP_1 <= 10          [Group 1 limit, wr limit]
+        TRXN_2 + TRXN_3 = GROUP_2 <= 1  [Group 2 limit, wr limits are greater]
+        TRXN_4 <= 5                     [wr limit]
+        TRXN_1 + TRXN_3 + TRXN_4 <= 10  [meas at X]
+        TRXN_2 <= 1                     [meas at Y]
+
+
+        1)  Solve priority 1. There are 3 variables with this priority. The proportions
+            should be:
+            GROUP_1: 10/16
+            GROUP_2:  1/16
+            TRXN_4:   5/16
+
+            The measurement at X constraint governs:
+            (10/16)x + TRXN_3 + (5/16)x <= 10    -->    x <= 10.6667
+
+            GROUP_1 = 10/16 * 10.6667 = 6.6667
+            GROUP_2 =  1/16 * 10.6667 = 0.6667
+            TRXN_4  =  5/16 * 10.6667 = 3.3333
+
+            This limits GROUP_1 and TRXN_4, but GROUP_2 is free to increase by 0.3333
+            until the total diversion amount or natural flow of 11 is reached:
+            GROUP_2 = 0.6667 + 0.3333 = 1.0000
+
+
+        2)  Solve the children of groups for priority 1, starting with sub-priority 2.
+            TRXN_1, TRXN_2, and TRXN_3 all have a sub-priority of 2.
+
+            But TRXN_3 is blocked at zero by the measurement at X constraint combined
+            with the Group 1 equality. The Group 1 equality requires TRXN_1 = 6.6667,
+            so there is nothing left for TRXN_3.
+
+            In the next iteration, TRXN_2 goes to 1.
+
+            The solution is:
+
+            TRXN_1 = 6.6667
+            TRXN_2 = 1
+            TRXN_3 = 0
+            TRXN_4 = 3.3333
+
+        """
+        DAY = '2025-01-01'
+
+        input = SolverInput(
+            accounting_graph=AccountingGraph(
+                zones=[
+                    Zone('S', ZoneTypes.SYSTEM_GAIN_LOSS),
+                    Zone('R', ZoneTypes.STREAM),
+                    Zone('U', ZoneTypes.USE),
+                    Zone('V', ZoneTypes.USE),
+                ],
+                interzone_flows=[
+                    InterzoneFlow('X', 'R', 'U',
+                                  flow_measurements=[FlowMeasurement('X')]),
+                    InterzoneFlow('Y', 'R', 'V',
+                                  flow_measurements=[FlowMeasurement('Y')]),
+                    InterzoneFlow('G', 'S', 'R', bidirectional=True,
+                                  flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE),
+                ],
+            ),
+            txns=[
+                TrxnGroup('GROUP_1', priority=1, upper_limit=10,
+                          children_trxns=[
+                              PathTrxn('TRXN_1', priority=2, upper_limit=10,
+                                       path=[TrxnPathItem('X', expected_values=[20/3])]),
+                          ]),
+                TrxnGroup('GROUP_2', priority=1, upper_limit=1,
+                          children_trxns=[
+                              PathTrxn('TRXN_2', priority=2, upper_limit=99,
+                                       path=[TrxnPathItem('Y', expected_values=[1])]),
+                              PathTrxn('TRXN_3', priority=2, upper_limit=1,
+                                       path=[TrxnPathItem('X', expected_values=[0])]),
+                          ]),
+                PathTrxn('TRXN_4', priority=1, upper_limit=5,
+                         path=[TrxnPathItem('X', expected_values=[10/3])]),
+            ],
+            measurements=MeasurementCollection(
+                series=[
+                    MeasurementSeries('X', [10]),
+                    MeasurementSeries('Y', [1]),
+                ],
+                beg_date=DAY,
+                end_date=DAY,
+            ),
+            beg_date=DAY,
+            end_date=DAY,
+        )
+        solve(input, check_expected_values=True)
 
 
 class RealProblems(unittest.TestCase):
