@@ -534,7 +534,7 @@ def _initial_system(
     equalities: list[_Row] = []
     easy_targets = _easy_floor_targets(model, targets)
 
-    # Targets with identical structural columns are interchangeable for the
+    # Targets and feasibility witnesses with identical columns are interchangeable for the
     # scalar feasibility question.  Replace them by one aggregate decision
     # variable before projection.  Individual proportional floors and upper
     # bounds are retained, so this changes only the symbolic representation,
@@ -547,10 +547,11 @@ def _initial_system(
     #     f_i * g <= U_i   for every i,
     #
     # which is an exact projection of the original x_i variables.
-    hard_targets = set(targets) - easy_targets
+    target_set = set(targets)
     signatures: dict[tuple, list[str]] = {}
-    for name in hard_targets:
-        variable = model.variables[name]
+    for name, variable in model.variables.items():
+        if name in easy_targets:
+            continue
         if not _literal_zero_scalar(variable.lower):
             continue
         signature = []
@@ -597,7 +598,8 @@ def _initial_system(
             upper = scalar_expr(variable.upper)
             uppers.append(upper)
             # Preserve the member's own proportional upper bound.
-            rows.append(_Row({}, {name: ONE_EXPR}, upper))
+            if name in target_set:
+                rows.append(_Row({}, {name: ONE_EXPR}, upper))
 
         if all_bounded:
             rows.append(_Row({aggregate: ONE_EXPR}, {}, add_expr(*uppers)))
@@ -605,7 +607,7 @@ def _initial_system(
         # X >= sum(f_i * g).
         rows.append(_Row(
             {aggregate: NEG_ONE_EXPR},
-            {name: ONE_EXPR for name in members},
+            {name: ONE_EXPR for name in members if name in target_set},
             ZERO_EXPR,
         ))
 

@@ -94,10 +94,10 @@ network from those inputs.
 
 ### `priority_blocks(input)`
 
-Produces stable priority cohorts.  Existing parent/child priority correction is
-preserved: a child whose priority is equal to or earlier than its parent is
-placed immediately after the parent.  Transactions are not filtered based on a
-representative day, because a later day may activate a currently inactive limit.
+Orders classes by the sequence of priorities from the root to each transaction.
+Equal paths form one proportional class, including children of tied parents.
+Once a class has settled its awards, its child classes allocate those awards
+before the next outside class. The same schedule runs after spill credits.
 
 ### `build_block_lp(input, block, layout, replay=False)`
 
@@ -124,8 +124,8 @@ Witnesses exist only to prove feasibility.  They include:
 
 - descendants of a group target, showing that a new reservation can eventually
   be delivered;
-- descendants of an outstanding senior reservation while an intervening outside
-  transaction is allocated;
+- unfinished children of already-awarded groups, keeping their full awards
+  feasible while child routes are selected;
 - replay-only real counterflow transactions needed to prove reservoir-edge net
   flow feasibility;
 - narrowly scoped replay reporting-slack witnesses where a storage outflow must
@@ -464,7 +464,6 @@ for each date:
         calculate and apply spill/import NF credit
         run replay formulas/kernels when applicable
 
-    verify reservations
     construct output apportionments/slack reporting
     commit group cumulative use and account balances
 ```

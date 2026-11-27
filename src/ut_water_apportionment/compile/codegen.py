@@ -1267,6 +1267,7 @@ def _required_inflow(state, factor_slot, remaining):
             self.emit(
                 f"    state[{self.slot_names[remaining_slot.index]}] = max(0.0, state[{self.slot_names[remaining_slot.index]}])"
             )
+        self.emit("    return")  # Also provides a body for empty graphs.
         self.emit("")
 
     def emit_spill_credit_function(self):
@@ -1420,19 +1421,7 @@ def _required_inflow(state, factor_slot, remaining):
             block_fn = f"_block_{index}"
             block_names.append(block_fn)
             self.emit(f"def {block_fn}(state):")
-            group_slots = compiled_operation.parent_feasibility_slots
-            for group_index, slot in enumerate(group_slots):
-                slot_name = self.slot_names[slot.index]
-                self.emit(
-                    f"    _prior_group_{group_index} = state[{slot_name}]"
-                )
-                self.emit(f"    state[{slot_name}] = 0.0")
             self.emit(f"    lp_solves = {primary_fn}(state)")
-            for group_index, slot in enumerate(group_slots):
-                slot_name = self.slot_names[slot.index]
-                self.emit(
-                    f"    state[{slot_name}] += _prior_group_{group_index}"
-                )
             if counterflow_fn is not None:
                 gate_expr = " or ".join(
                     "("
@@ -1447,18 +1436,7 @@ def _required_inflow(state, factor_slot, remaining):
                     if name in self.state_layout.limits
                 ) or "False"
                 self.emit(f"    if ({gate_expr}) and ({target_limit_expr}):")
-                for group_index, slot in enumerate(group_slots):
-                    slot_name = self.slot_names[slot.index]
-                    self.emit(
-                        f"        _prior_group_{group_index} = state[{slot_name}]"
-                    )
-                    self.emit(f"        state[{slot_name}] = 0.0")
                 self.emit(f"        lp_solves += {counterflow_fn}(state)")
-                for group_index, slot in enumerate(group_slots):
-                    slot_name = self.slot_names[slot.index]
-                    self.emit(
-                        f"        state[{slot_name}] += _prior_group_{group_index}"
-                    )
                 for flow_id in completion.normalize_flows:
                     available = self.slot_names[
                         self.state_layout.measurement_available[flow_id].index

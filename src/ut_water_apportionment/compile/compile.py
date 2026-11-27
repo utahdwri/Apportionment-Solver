@@ -4,7 +4,7 @@ from math import isfinite
 from typing import Callable
 
 from ..models import PathTrxn, SolverInput, TrxnGroup, ZoneTypes
-from ..trxn_schedule import prepare_transaction_priorities
+from ..trxn_schedule import prepare_transaction_priorities, transactions_with_priority_paths
 from .kernel import (
     CompiledKernel, compile_direct_kernel, compile_lp_kernel,
     compile_proportional_kernel, compile_scalar_formula_kernel,
@@ -17,6 +17,7 @@ from .state import RuntimeStateLayout, build_runtime_state_layout
 class PriorityBlock:
     trxns: list[TrxnGroup | PathTrxn]
     priority_order: float
+    priority_path: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,6 @@ class CompiledOperation:
 
     primary: CompiledKernel
     counterflow: CounterflowCompletion | None = None
-    parent_feasibility_slots: tuple[Slot, ...] = ()
 
     def kernels(self) -> tuple[CompiledKernel, ...]:
         """Return every compiled kernel owned by this operation."""
@@ -121,7 +121,9 @@ def compile(
     )
     operations = []
 
-    for block in priority_blocks(state_layout.input):
+    schedule = state_layout.schedule
+    scheduled = ((txn, schedule.priority_paths[txn.id]) for txn in schedule.all_trxns)
+    for block in _priority_blocks(scheduled):
         model = build_block_lp(state_layout.input, block, state_layout)
         primary = compile_block(model, options)
         counterflow = None
@@ -143,14 +145,7 @@ def compile(
                 normalize_flows=normalize,
             )
 
-        parent_feasibility_slots = tuple(
-            state_layout.groups[transaction.id]
-            for transaction in block.trxns
-            if isinstance(transaction, TrxnGroup)
-        )
-        operations.append(CompiledOperation(
-            primary, counterflow, parent_feasibility_slots
-        ))
+        operations.append(CompiledOperation(primary, counterflow))
 
     return CompiledPlan(state_layout, operations)
 
@@ -276,29 +271,28 @@ def try_compile_parent_group_formula(lp_model):
 
 
 def priority_blocks(input: SolverInput) -> list[PriorityBlock]:
-    """Stable priority groups; reference cfs are bound daily, never frozen here.
+    """Sort classes by their ancestry so children immediately follow tied parents."""
+    prepared = prepare_transaction_priorities(input.txns)
+    return _priority_blocks(transactions_with_priority_paths(prepared))
 
-    Prepare the same effective priorities as TrxnSchedule: defaults run in
-    input order, explicit equal priorities share a block, and children follow
-    their parent. Do not filter an inactive first day's transactions: later
-    dates can activate them without recompilation.
-    """
-    groups = {}
+
+def _priority_blocks(transactions):
+    classes = {}
     seen = set()
-
-    def visit(transactions):
-        for transaction in transactions:
-            if transaction.id in seen:
-                raise ValueError(f"Duplicate transaction ID: {transaction.id!r}")
-            seen.add(transaction.id)
-            if isinstance(transaction, PathTrxn) and transaction.is_slack:
-                continue
-            groups.setdefault(transaction.priority, []).append(transaction)
-            if isinstance(transaction, TrxnGroup):
-                visit(transaction.children_trxns)
-
-    visit(prepare_transaction_priorities(input.txns))
-    return [PriorityBlock(groups[priority], priority) for priority in sorted(groups)]
+    for txn, key in transactions:
+        if txn.id in seen:
+            raise ValueError(f"Duplicate transaction ID: {txn.id!r}")
+        seen.add(txn.id)
+        if isinstance(txn, PathTrxn) and txn.is_slack:
+            continue
+        if key not in classes:
+            # Preserve the historical numeric label for callers displaying blocks.
+            label = txn.priority
+            if len(key) > 1 and label <= classes[key[:-1]].priority_order:
+                label = classes[key[:-1]].priority_order + 1e-5
+            classes[key] = PriorityBlock([], label, key)
+        classes[key].trxns.append(txn)
+    return [classes[key] for key in sorted(classes)]
 
 
 def build_block_lp(
@@ -332,8 +326,8 @@ def build_block_lp(
       routed natural flow.
     * Parent-feasibility rows: temporary child witnesses must be able to
       consume the parent increment under current parent-priority conditions.
-    * Parent-cap rows: real child allocations may not exceed the parent's
-      remaining allocation.
+    * Parent-award rows: unfinished children must jointly account for each
+      already-awarded group's remaining amount.
 
     Only the current block's target variables are committed to runtime state.
     The other variables are LP witnesses and disappear after the solve.
@@ -350,22 +344,37 @@ def build_block_lp(
     if not targets or len(targets) != len(target_ids):
         raise ValueError("A priority block must contain distinct target transactions")
 
+    class_path = block.priority_path or (block.priority_order,)
     for transaction in block.trxns:
         if transaction.id not in layout.transactions:
             raise ValueError(f"Unknown block transaction: {transaction.id!r}")
-        if layout.transactions[transaction.id].priority != block.priority_order:
+        if layout.schedule.priority_paths[transaction.id] != class_path:
             raise ValueError(f"Priority mismatch for {transaction.id!r}")
 
     included = set(targets)
 
     # A group target is limited to what its descendants could consume under
     # the conditions that exist at the parent's priority.  Descendants are
-    # temporary local feasibility witnesses only: they are discarded after
-    # this block and are NOT carried through intervening priorities.
+    # feasibility witnesses here. Their own classes choose the child routes.
     for name in target_ids:
         transaction = layout.transactions[name]
         if isinstance(transaction, TrxnGroup):
             included.update(layout.descendants(name))
+
+    # Preserve every unfinished peer award while choosing child routes. Later
+    # children can demonstrate a feasible completion without committing it.
+    unfinished = {}
+    for group_id in layout.groups:
+        parent_path = layout.schedule.priority_paths[group_id]
+        if parent_path != class_path[:len(parent_path)] or len(parent_path) == len(class_path):
+            continue
+        group = layout.transactions[group_id]
+        children = [child.id for child in group.children_trxns
+                    if layout.schedule.priority_paths[child.id] >= class_path]
+        if children:
+            unfinished[group_id] = children
+            for child_id in children:
+                included.update(layout.descendants(child_id))
 
     # Counterflow completion: identify the reservoir-edge net-flow rows that
     # need to be active. Both storage fills and releases may use real future
@@ -435,7 +444,7 @@ def build_block_lp(
             for transaction, item in layout.schedule.lookup_flow_trxns[flow_id]:
                 name = transaction.id
                 if (name not in layout.transactions
-                        or transaction.priority < block.priority_order
+                        or layout.schedule.priority_paths[name] < class_path
                         or (1 if item.factor > 0 else -1) != -target_direction):
                     continue
                 included.add(name)
@@ -504,19 +513,12 @@ def build_block_lp(
             ] = reservation_coefficient
 
     # ------------------------------------------------------------------
-    # 2. Add LP variables.
-    #
-    #    A variable is the additional allocation for that transaction in this
-    #    block solve.  Transactions from an already-processed priority can be
-    #    present only as part of a reservation subtree, so freeze their new
-    #    increment at zero.
+    # 2. Add the target and witness increments in stable transaction order.
     # ------------------------------------------------------------------
-    variables = {}
-    for name, transaction in layout.transactions.items():
-        if name not in included:
-            continue
-        upper = 0.0 if transaction.priority < block.priority_order else layout.limits[name]
-        variables[name] = Variable(lower=0.0, upper=upper)
+    variables = {
+        name: Variable(lower=0.0, upper=layout.limits[name])
+        for name in layout.transactions if name in included
+    }
 
     counterflow_residual_variables: dict[tuple[str, int], str] = {}
     if counterflow:
@@ -756,18 +758,8 @@ def build_block_lp(
                 )
 
     # ------------------------------------------------------------------
-    # 6. Add group-reservation equalities.
-    #
-    #         sum(direct-child witness increments) - group increment
-    #             = reservation created during this block invocation
-    #
-    #     The generated block wrapper temporarily removes any reservation that
-    #     existed before this invocation.  ``remaining_group`` therefore tracks
-    #     only parent allocation created by earlier proportional increments in
-    #     this same call, preventing those increments from reusing child
-    #     capacity while avoiding re-proving an old reservation after spill.
-    #     Witness values are not committed to runtime state.
-    # ------------------------------------------------------------------
+    # A new group award plus any outstanding amount from earlier increments
+    # must fit through its direct children, including nested groups.
     for name in variables:
         if name not in layout.transactions:
             continue
@@ -785,21 +777,11 @@ def build_block_lp(
         set_coefficient(constraint_name, name, -1.0)
 
     # ------------------------------------------------------------------
-    # 6b. Add parent-cap constraints for REAL child targets.
-    #
-    #     Children may consume no more than the amount currently reserved by
-    #     their direct parent. Multiple equal-priority siblings share the cap.
-    #     Unlike the feasibility witnesses above, these are actual allocations.
-    # ------------------------------------------------------------------
-    target_children_by_parent = {}
-    for name in target_ids:
-        parent = layout.parents.get(name)
-        if parent is not None:
-            target_children_by_parent.setdefault(parent, []).append(name)
-
-    for parent, children in target_children_by_parent.items():
-        constraint_name = f"parent_cap[{parent!r}]"
-        add_constraint(constraint_name, upper=layout.groups[parent])
+    # All remaining children must collectively realize the fixed award. This
+    # prevents a flexible child from taking another group's only usable route.
+    for parent, children in unfinished.items():
+        constraint_name = f"parent_award[{parent!r}]"
+        add_constraint(constraint_name, lower=layout.groups[parent], upper=layout.groups[parent])
         for child in children:
             set_coefficient(constraint_name, child, 1.0)
 

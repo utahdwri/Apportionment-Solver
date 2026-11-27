@@ -145,6 +145,19 @@ class BlockCompilerTests(TestCase):
         self.assertEqual(output['2025-01-01', 'A', 'D', True], 4)
         self.assertEqual(output['2025-01-01', 'SLACK_R_TO_U_D', 'D', True], 6)
 
+    def test_nested_children_finish_before_the_next_outside_priority(self):
+        # Both children have priorities earlier than the subgroup's numeric
+        # priority. Their local ordering still gives the first diversion to A.
+        children = [transaction('B', 2, flow='D2'), transaction('A', 1)]
+        subgroup = TrxnGroup('Q', priority=20, upper_limit=5, children_trxns=children)
+        group = TrxnGroup('P', priority=5, upper_limit=5, children_trxns=[subgroup])
+        plan, output = self.compile_and_solve(problem(
+            [transaction('outside', 6), group], (5,), split=True))
+        self.assertEqual([list(op.primary.model.updates) for op in plan.operations],
+                         [['P'], ['Q'], ['A'], ['B'], ['outside']])
+        self.assertEqual(output['2025-01-01', 'A', 'D', True], 5)
+        self.assertEqual(output['2025-01-01', 'outside', 'D', True], 0)
+
     def test_equal_priority_parent_reservations_with_distinct_bottlenecks(self):
         parents = [
             TrxnGroup(id='P', priority=1, upper_limit=10,

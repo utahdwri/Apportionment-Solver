@@ -8,44 +8,25 @@ from .models import (
 from .graph_manager import GraphManager
 
 
-# Set up logging.
-import logging
-logger = logging.getLogger(__name__)
+def transactions_with_priority_paths(transactions, parent_path=()):
+    """A group class is followed by its children before the next peer class."""
+    for txn in transactions:
+        path = (*parent_path, txn.priority)
+        yield txn, path
+        if isinstance(txn, TrxnGroup):
+            yield from transactions_with_priority_paths(txn.children_trxns, path)
 
 
 def prepare_transaction_priorities(txns: list[PathTrxn | TrxnGroup]):
-    """Copy transactions and assign their effective solver priorities.
-
-    Default-priority transactions follow input order, visiting nested groups
-    parent first. Their internal priorities start at DEFAULT_TRXN_PRIORITY
-    and increase by one. Explicit priorities keep their existing sharing and
-    parent-before-child rules. Reporting slacks do not participate.
-    """
+    """Assign distinct input-order defaults. Explicit priorities are local to a level."""
     transactions = deepcopy(txns)
     next_default_priority = DEFAULT_TRXN_PRIORITY
-
-    def visit(items, parent_priority=None):
-        nonlocal next_default_priority
-        for transaction in items:
-            if isinstance(transaction, PathTrxn) and transaction.is_slack:
-                continue
-            if transaction.priority == DEFAULT_TRXN_PRIORITY:
-                transaction.priority = next_default_priority
-                if parent_priority is not None:
-                    transaction.priority = max(transaction.priority, parent_priority + 1)
-                next_default_priority = transaction.priority + 1
-            elif parent_priority is not None and transaction.priority <= parent_priority:
-                new_priority = parent_priority + 1e-5
-                logger.warning(
-                    f"WARNING: Child transaction '{transaction.id}' priority ({transaction.priority}) "
-                    f"equals or precedes parent priority ({parent_priority}). "
-                    f"Adjusting '{transaction.id}' priority to {new_priority}."
-                )
-                transaction.priority = new_priority
-            if isinstance(transaction, TrxnGroup):
-                visit(transaction.children_trxns, transaction.priority)
-
-    visit(transactions)
+    for txn in TrxnSchedule.traverse_vars(transactions):
+        if isinstance(txn, PathTrxn) and txn.is_slack:
+            continue
+        if txn.priority == DEFAULT_TRXN_PRIORITY:
+            txn.priority = next_default_priority
+            next_default_priority += 1
     return transactions
 
 
@@ -58,7 +39,11 @@ class TrxnSchedule:
 
         self.gm = gm
         p_trxns = self._init_process_input_trxns(txns)
-        self.all_trxns = list(self.traverse_vars(p_trxns))
+        self.priority_paths = {}
+        self.all_trxns = []
+        for txn, path in transactions_with_priority_paths(p_trxns):
+            self.all_trxns.append(txn)
+            self.priority_paths[txn.id] = path
 
         self.ordered_paths = self._init_build_ordered_paths()
         self._validate_account_references()
@@ -69,12 +54,6 @@ class TrxnSchedule:
             for zone_id, trxns in self._natural_flow_trxns.items()
             for trxn in trxns
         }
-        priority_groups: dict[float, list[PathTrxn | TrxnGroup]] = {}
-        for trxn in self.all_trxns:
-            priority = trxn.priority if trxn.priority is not None else -1
-            priority_groups.setdefault(priority, []).append(trxn)
-
-
         self.lookup_flow_trxns = self._init_build_flow_trxns_lookup()
 
         # State that persists across daily LP instances.
@@ -111,6 +90,7 @@ class TrxnSchedule:
         clone = object.__new__(type(self))
         clone.gm = self.gm if gm is None else gm
         clone.all_trxns = self.all_trxns
+        clone.priority_paths = self.priority_paths
         clone.ordered_paths = self.ordered_paths
         clone._natural_flow_trxns = self._natural_flow_trxns
         clone._nf_zone_by_trxn_id = self._nf_zone_by_trxn_id
