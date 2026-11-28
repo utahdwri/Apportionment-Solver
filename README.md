@@ -235,3 +235,10 @@ print(plan.code())          # The exact Python program executed each day.
 result = plan.solve()       # Complete SolverOutput; LP fallback when needed.
 print(result.compilation_report)
 ```
+
+
+
+
+##
+
+lexicographic max-min fairness - this term closely describes what this solver is about...

@@ -3351,3 +3351,206 @@ class TestGroupUnwind(unittest.TestCase):
         )
         solve(input, check_expected_values=True)
 
+
+
+class SpillPriorityTests(unittest.TestCase):
+    # Added 11/27/2026
+
+    def _spill_priority_input(self, priority_b, expected_a, expected_b):
+        day = "2025-01-01"
+
+        accounting_graph = AccountingGraph(
+            zones=[
+                Zone("SYS", ZoneTypes.SYSTEM_GAIN_LOSS),
+                Zone("STORAGE", ZoneTypes.STORAGE),
+                Zone("A", ZoneTypes.STREAM),
+                Zone("B", ZoneTypes.STREAM),
+                Zone("C", ZoneTypes.STREAM),
+                Zone("USER", ZoneTypes.USE),
+                Zone("OTHER", ZoneTypes.USE),
+            ],
+            interzone_flows=[
+                InterzoneFlow("SPILL", "STORAGE", "A",
+                              flow_measurements=[FlowMeasurement("SPILL")]),
+                InterzoneFlow("A>C", "A", "C",
+                              flow_measurements=[FlowMeasurement("A>C")]),
+                InterzoneFlow("B>C", "B", "C",
+                              flow_measurements=[FlowMeasurement("B>C")]),
+                InterzoneFlow("C>USER", "C", "USER",
+                              flow_measurements=[FlowMeasurement("C>USER")]),
+                InterzoneFlow("C>OTHER", "C", "OTHER",
+                              flow_measurements=[FlowMeasurement("C>OTHER")]),
+                InterzoneFlow("GAIN_A", "SYS", "A", bidirectional=True,
+                              flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE),
+                InterzoneFlow("GAIN_B", "SYS", "B", bidirectional=True,
+                              flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE),
+                InterzoneFlow("GAIN_C", "SYS", "C", bidirectional=True,
+                              flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE),
+            ],
+        )
+
+        return SolverInput(
+            beg_date=day,
+            end_date=day,
+            accounting_graph=accounting_graph,
+            measurements=MeasurementCollection(
+                beg_date=day,
+                end_date=day,
+                series=[
+                    MeasurementSeries("SPILL", [10]),
+                    MeasurementSeries("A>C", [10]),
+                    MeasurementSeries("B>C", [10]),
+                    MeasurementSeries("C>USER", [10]),
+                    MeasurementSeries("C>OTHER", [10]),
+                ],
+            ),
+            txns=[
+                PathTrxn(
+                    id="TRXN_A", priority=1, upper_limit=10,
+                    path=[
+                        TrxnPathItem("A>C", expected_values=[expected_a]),
+                        TrxnPathItem("C>USER", expected_values=[expected_a]),
+                    ],
+                ),
+                PathTrxn(
+                    id="TRXN_B", priority=priority_b, upper_limit=10,
+                    path=[
+                        TrxnPathItem("B>C", expected_values=[expected_b]),
+                        TrxnPathItem("C>USER", expected_values=[expected_b]),
+                    ],
+                ),
+            ],
+        )
+
+    def test_spill_can_displace_junior_at_shared_diversion(self):
+        """Apply seniority to the final awards after accounting for spill.
+
+        [STOR]
+         |                                    TRXN_A: A>C>USER, priority 1, 10cfs
+         10                                   TRXN_B: B>C>USER, priority 2, 10cfs
+         v
+        [A] --10--> [ ] --10--> [USER]
+                    [C]
+        [B] --10--> [ ] --10--> [OTHER]
+
+        Each branch carries 10 cfs to C. All flow in branch A is storage spill.
+        Branch B gains 10 cfs of natural flow. C's two measured diversions
+        account for the full 20 cfs, so C has no additional gain. Both
+        transactions compete for the same 10 cfs diversion to USER.
+
+        The first pass gives B all 10 cfs because A has zero natural flow
+        before spill is credited. Once the 10 cfs of spill is eligible for A,
+        moving the full award from junior B to senior A satisfies the same
+        measurements and limits. The residual 10 cfs still goes to OTHER.
+        """
+        problem = self._spill_priority_input(priority_b=2, expected_a=10, expected_b=0)
+        solve(problem, check_expected_values=True)
+
+    def test_spill_can_rebalance_equal_priority_at_shared_diversion(self):
+        """Apply proportional sharing to final awards after accounting for spill.
+
+        With tied priorities and identical 10 cfs limits, A and B have equal
+        sharing weights. Once the spill credit is included, each can supply
+        at least 5 cfs. Splitting USER's diversion 5/5 raises the smaller
+        award per unit of weight while preserving all measured flows.
+        """
+        problem = self._spill_priority_input(priority_b=1, expected_a=5, expected_b=5)
+        solve(problem, check_expected_values=True)
+
+
+
+class CounterflowPriorityTests(unittest.TestCase):
+
+    def _counterflow_input(self, *, diversion_priority, group_fill, expected_fill):
+        day = "2025-01-01"
+        fill = PathTrxn(
+            "FILL", priority=1, upper_limit=10,
+            path=[TrxnPathItem("R>S", expected_values=[expected_fill])],
+        )
+        fill_award = (
+            TrxnGroup("FILL_GROUP", priority=1, upper_limit=10, children_trxns=[fill])
+            if group_fill else fill
+        )
+
+        return SolverInput(
+            beg_date=day,
+            end_date=day,
+            accounting_graph=AccountingGraph(
+                zones=[
+                    Zone("SYS", ZoneTypes.SYSTEM_GAIN_LOSS),
+                    Zone("R", ZoneTypes.STREAM),
+                    Zone("S", ZoneTypes.STORAGE),
+                    Zone("U", ZoneTypes.USE),
+                ],
+                interzone_flows=[
+                    InterzoneFlow(
+                        "GAIN", "SYS", "R", bidirectional=True,
+                        flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE,
+                    ),
+                    InterzoneFlow(
+                        "R>S", "R", "S", bidirectional=True,
+                        flow_measurements=[FlowMeasurement("STORAGE_NET")],
+                    ),
+                    InterzoneFlow(
+                        "R>U", "R", "U",
+                        flow_measurements=[FlowMeasurement("DIVERSION")],
+                    ),
+                ],
+            ),
+            measurements=MeasurementCollection(
+                beg_date=day,
+                end_date=day,
+                series=[
+                    MeasurementSeries("STORAGE_NET", [0]),
+                    MeasurementSeries("DIVERSION", [10]),
+                ],
+            ),
+            txns=[
+                fill_award,
+                PathTrxn(
+                    "DIVERT", priority=diversion_priority, upper_limit=10,
+                    path=[TrxnPathItem("R>U", expected_values=[10 - expected_fill])],
+                ),
+                PathTrxn(
+                    "RELEASE", priority=3, upper_limit=10,
+                    path=[
+                        TrxnPathItem("R>S", factor=-1, expected_values=[-expected_fill]),
+                        TrxnPathItem("R>U", expected_values=[expected_fill]),
+                    ],
+                ),
+            ],
+        )
+
+    def test_counterflow_preserves_equal_priority_shares(self):
+        """A storage fill and direct diversion have equal priorities and caps.
+
+        [ ]<-- 0--> [S] Storage       FILL:    R>S  , priority 1, 10cfs
+        [R]                           DIVERT:    R>U, priority 1, 10cfs
+        [ ] --10--> [U] Use           RELEASE: S>R>U, priority 3, 10cfs
+
+        The direct pass awards the 10 cfs diversion before considering the
+        counterflow-supported fill. A 5 cfs fill and 5 cfs release cancel on
+        the reservoir edge, and the release and direct diversion together
+        account for the measured 10 cfs diversion. This gives each tied
+        transaction 5 cfs.
+        """
+        problem = self._counterflow_input(
+            diversion_priority=1, group_fill=False, expected_fill=5,
+        )
+        solve(problem, check_expected_values=True)
+
+    def test_senior_group_can_fill_using_junior_counterflow(self):
+        """A one-child senior fill group can use the same release as a witness.
+
+        The child is the group's only fill route. A 10 cfs fill and an equal
+        release keep the measured reservoir flow at zero. The release supplies
+        the entire measured diversion, displacing the junior direct diversion.
+        """
+        problem = self._counterflow_input(
+            diversion_priority=2, group_fill=True, expected_fill=10,
+        )
+        solve(problem, check_expected_values=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

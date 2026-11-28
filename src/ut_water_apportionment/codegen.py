@@ -77,6 +77,33 @@ def _allocate_proportionally(state, references, maximum, commit, blockers, sum_s
     return calls
 """.strip()
 
+_DAILY_READING_SOURCE = """
+def _series_at(series, measurement_id, index):
+    values = series[measurement_id]
+    return values[index] if 0 <= index < len(values) else None
+
+
+def _weighted_reading(series, terms, index, flow_id, day):
+    total = 0.0
+    for measurement_id, factor in terms:
+        reading = _series_at(series, measurement_id, index)
+        if reading is not None:
+            total += reading * factor
+    if not isfinite(total):
+        raise ValueError(f"Non-finite measurement for {flow_id!r} on {day}")
+    return total
+
+
+def _storage_change(series, gauges, index):
+    for measurement_id in gauges:
+        today = _series_at(series, measurement_id, index)
+        yesterday = _series_at(series, measurement_id, index - 1)
+        if today is not None and yesterday is not None:
+            return today - yesterday
+    return 0.0
+""".strip()
+
+
 _DIRECT_SOURCE = """
 def checked_nonnegative_increment(amount):
     if not isfinite(amount) or amount < -TOL:
@@ -164,14 +191,15 @@ def _solve_lp(bounds, constraints, *, weights=None, proportions=None):
         b_eq=eq_rhs or None,
         bounds=limits,
         method="highs-ds",
-        options={"primal_feasibility_tolerance": 1e-8},
+        options={"primal_feasibility_tolerance": 1e-6},
     )
     if not result.success:
         raise SolverError(f"LP for {tuple(bounds)} failed: {result.message}")
     return result.x.tolist()
 
 
-def _lp_blockers(bounds, constraints, active):
+def _structural_blockers(bounds, constraints, active):
+    # Find exhausted limits and rows with no live offsetting variables.
     blocked = {name for name in active if bounds[name][1] is not None and bounds[name][1] <= TOL}
     for _, coefficients, lower, upper in constraints:
         live = {
@@ -266,7 +294,7 @@ class PythonPlanEmitter:
             used.add(name)
             self.slot_names[slot.index] = name
 
-        graph = checked.input.accounting_graph
+        graph = checked.graph
         self.flow_tags = {
             flow.id: f"{index}_{_identifier(flow.id)}"
             for index, flow in enumerate(graph.interzone_flows)
@@ -343,21 +371,21 @@ class PythonPlanEmitter:
         return _py_float(float(limit))
 
     def emit_embedded_data(self):
-        problem = self.checked.input
+        problem = self.checked
         graph = self.checked.graph
         self.emit("# " + "=" * 76)
         self.emit("# EMBEDDED INPUT DATA")
         self.emit("# " + "=" * 76)
         self.emit(f"BEGIN_DATE = {problem.beg_date!r}")
         self.emit(f"END_DATE = {problem.end_date!r}")
-        self.emit(f"MEASUREMENT_BEGIN_DATE = {problem.measurements.beg_date!r}")
+        self.emit(f"MEASUREMENT_BEGIN_DATE = {problem.measurement_begin!r}")
         self.emit(f"MAX_DAILY_APPORTIONMENT = {_py_float(self.checked.max_daily_apportionment)}")
         self.emit("")
 
         self.emit("DEFAULT_MEASUREMENTS = {")
-        for series in sorted(problem.measurements.series, key=lambda s: s.id):
-            rendered = ", ".join("None" if v is None else _py_float(v) for v in series.values)
-            self.emit(f"    {series.id!r}: [{rendered}],")
+        for name, values in sorted(problem.measurement_series.items()):
+            rendered = ", ".join("None" if v is None else _py_float(v) for v in values)
+            self.emit(f"    {name!r}: ({rendered},)," if values else f"    {name!r}: (),")
         self.emit("}")
         self.emit("")
 
@@ -375,6 +403,16 @@ class PythonPlanEmitter:
         self.emit("}")
         self.emit("")
 
+    def emit_reading(self, slot, flow_id, lag, measurements, *, clamp=False):
+        terms = ", ".join(
+            f"({str(m.measurement_id)!r}, {_py_float(m.adjustment_factor)})"
+            for m in measurements
+        )
+        terms = f"({terms},)" if terms else "()"
+        self.emit(f"    _total = _weighted_reading(series, {terms}, index - {lag}, {flow_id!r}, day)")
+        value = "max(0.0, _total)" if clamp else "_total"
+        self.emit(f"    {self.slot_ref(slot)} = {value}")
+
     def emit_daily_bookkeeping(self):
         checked = self.checked
         layout = self.state_layout
@@ -384,81 +422,38 @@ class PythonPlanEmitter:
         self.emit("# " + "=" * 76)
         self.emit("# DAILY BINDING, CARRYOVER & REPORTING")
         self.emit("# " + "=" * 76)
-        self.emit("def _series_at(series, meas_id, idx):")
-        self.emit("    values = series.get(meas_id)")
-        self.emit("    if values is None:")
-        self.emit("        raise ValueError(f'Missing measurement series \"{meas_id}\"')")
-        self.emit("    return values[idx] if 0 <= idx < len(values) else None")
+        self.emit(_DAILY_READING_SOURCE)
         self.emit("")
 
         self.emit("def _bind_day(state, series, index, day, balances, used):")
-        for flow in sorted(graph.interzone_flows, key=lambda f: f.id):
+        for flow in graph.interzone_flows:
             from_slot = self.slot_ref(layout.loss_from_delivery[flow.id])
             to_slot = self.slot_ref(layout.loss_to_delivery[flow.id])
             self.emit(f"    {from_slot} = {self._loss_expr_on_day(flow.loss_from_zone, 'day')}")
             self.emit(f"    {to_slot} = {self._loss_expr_on_day(flow.loss_to_zone, 'day')}")
-
-        for flow in sorted(graph.interzone_flows, key=lambda f: f.id):
-            lag = int(checked.flow_lags[flow.id])
+            lag = checked.flow_lags[flow.id]
             if flow.flow_type == FlowComponentsTypes.OBSERVATION:
-                meas_slot = self.slot_ref(layout.measurements[flow.id])
-                if not flow.flow_measurements:
-                    self.emit(f"    {meas_slot} = 0.0")
-                else:
-                    terms = ", ".join(
-                        f"({str(m.measurement_id)!r}, {_py_float(m.adjustment_factor)})"
-                        for m in flow.flow_measurements
-                    )
-                    self.emit(f"    _terms = [{terms}]")
-                    self.emit(
-                        f"    _vals = [_series_at(series, _m, index - {lag}) * _k for _m, _k in _terms if _series_at(series, _m, index - {lag}) is not None]"
-                    )
-                    self.emit("    _total = sum(_vals) if _vals else 0.0")
-                    self.emit(f"    if not isfinite(_total): raise ValueError(f'Non-finite measurement for \"{flow.id}\" on {{day}}')")
-                    if not flow.bidirectional:
-                        self.emit(f"    {meas_slot} = max(0.0, _total)")
-                    else:
-                        self.emit(f"    {meas_slot} = _total")
+                self.emit_reading(layout.measurements[flow.id], flow.id, lag,
+                                  flow.flow_measurements, clamp=not flow.bidirectional)
             if flow.id in layout.specified_natural_flow:
-                spec_slot = self.slot_ref(layout.specified_natural_flow[flow.id])
-                if not flow.nf_measurements:
-                    self.emit(f"    {spec_slot} = 0.0")
-                else:
-                    terms = ", ".join(
-                        f"({str(m.measurement_id)!r}, {_py_float(m.adjustment_factor)})"
-                        for m in flow.nf_measurements
-                    )
-                    self.emit(f"    _nf_terms = [{terms}]")
-                    self.emit(
-                        f"    _nf_total = sum(_series_at(series, _m, index - {lag}) * _k for _m, _k in _nf_terms if _series_at(series, _m, index - {lag}) is not None)"
-                    )
-                    self.emit(f"    if not isfinite(_nf_total): raise ValueError(f'Non-finite specified NF for \"{flow.id}\" on {{day}}')")
-                    self.emit(f"    {spec_slot} = _nf_total")
+                self.emit_reading(layout.specified_natural_flow[flow.id], flow.id,
+                                  lag, flow.nf_measurements)
 
         for zone_id, residuals in checked.balance_order:
             zone = graph.get_zone_by_id(zone_id)
             lag = int(checked.zone_lags.get(zone_id, 0))
-            in_expr = " + ".join(
-                self.slot_ref(layout.measurements[f.id])
-                for f in graph.get_zone_inflows(zone_id)
-            ) or "0.0"
-            out_expr = " + ".join(
-                self.slot_ref(layout.measurements[f.id])
-                for f in graph.get_zone_outflows(zone_id)
-            ) or "0.0"
-
-            self.emit(f"    _ds_{_identifier(zone_id)} = 0.0")
-            for meas_id in zone.storage_meas_ids:
-                sid = str(meas_id)
-                self.emit(f"    _t0 = _series_at(series, {sid!r}, index - {lag})")
-                self.emit(f"    _t1 = _series_at(series, {sid!r}, index - {lag} - 1)")
-                self.emit("    if _t0 is not None and _t1 is not None:")
-                self.emit(f"        _ds_{_identifier(zone_id)} = _t0 - _t1")
-                #self.emit("        break")                                             # TODO - I don't think this line is needed. I get an error with it in.
-            self.emit(
-                f"    _res_{_identifier(zone_id)} = ({out_expr}) + _ds_{_identifier(zone_id)} - ({in_expr})"
-            )
-            self.emit(f"    if not isfinite(_res_{_identifier(zone_id)}): raise ValueError(f'Non-finite residual for zone \"{zone_id}\" on {{day}}')")
+            inflows = ", ".join(self.slot_ref(layout.measurements[f.id])
+                                for f in graph.get_zone_inflows(zone_id))
+            outflows = ", ".join(self.slot_ref(layout.measurements[f.id])
+                                 for f in graph.get_zone_outflows(zone_id))
+            inflows = f"({inflows},)" if inflows else "()"
+            outflows = f"({outflows},)" if outflows else "()"
+            gauges = tuple(map(str, zone.storage_meas_ids)) if zone.type in (
+                ZoneTypes.STREAM, ZoneTypes.STORAGE
+            ) else ()
+            self.emit(f"    _change = _storage_change(series, {gauges!r}, index - {lag})")
+            self.emit(f"    _residual = sum({outflows}) + _change - sum({inflows})")
+            self.emit(f"    if not isfinite(_residual): raise ValueError(\"Non-finite residual for zone \" + {zone_id!r} + ' on ' + day)")
             for f in residuals:
                 into_zone = f.to_zone == zone_id
                 sign_lit = "1.0" if into_zone else "-1.0"
@@ -466,14 +461,14 @@ class PythonPlanEmitter:
                     layout.loss_to_delivery[f.id] if into_zone else layout.loss_from_delivery[f.id]
                 )
                 target_slot = self.slot_ref(layout.measurements[f.id])
-                self.emit(f"    if _res_{_identifier(zone_id)} >= 0 and {bool(f.residual_for_gains)!r}:")
+                self.emit(f"    if _residual >= 0 and {bool(f.residual_for_gains)!r}:")
                 self.emit(f"        if {endpoint_slot} <= 1e-10:")
-                self.emit(f"            if _res_{_identifier(zone_id)} > 1e-10: raise ValueError(f'Cannot deliver residual {{_res_{_identifier(zone_id)}}} on {{day}}')")
+                self.emit(f"            if _residual > 1e-10: raise ValueError(f'Cannot deliver residual {{_residual}} on {{day}}')")
                 self.emit(f"            {target_slot} = 0.0")
                 self.emit("        else:")
-                self.emit(f"            {target_slot} = ({sign_lit}) * _res_{_identifier(zone_id)} / {endpoint_slot}")
-                self.emit(f"    elif _res_{_identifier(zone_id)} < 0 and {bool(f.residual_for_losses)!r}:")
-                self.emit(f"        {target_slot} = ({sign_lit}) * _res_{_identifier(zone_id)} * {endpoint_slot}")
+                self.emit(f"            {target_slot} = ({sign_lit}) * _residual / {endpoint_slot}")
+                self.emit(f"    elif _residual < 0 and {bool(f.residual_for_losses)!r}:")
+                self.emit(f"        {target_slot} = ({sign_lit}) * _residual * {endpoint_slot}")
 
         for flow in sorted(graph.interzone_flows, key=lambda f: f.id):
             m_slot = self.slot_ref(layout.measurements[flow.id])
@@ -491,7 +486,7 @@ class PythonPlanEmitter:
             act_slot = self.slot_ref(layout.boundary_natural_active[flow_id])
             self.emit(f"    if day in EXTERNAL_NATURAL_FLOWS.get({flow_id!r}, {{}}):")
             self.emit(f"        _bval = EXTERNAL_NATURAL_FLOWS[{flow_id!r}][day]")
-            self.emit(f"        if not isfinite(_bval): raise ValueError(f'Non-finite boundary flow for \"{flow_id}\" on {{day}}')")
+            self.emit(f"        if not isfinite(_bval): raise ValueError('Non-finite boundary flow for ' + {flow_id!r} + ' on ' + day)")
             self.emit(f"        {amt_slot} = _bval")
             self.emit(f"        {act_slot} = 1.0")
 
@@ -527,7 +522,7 @@ class PythonPlanEmitter:
             upper_expr = self._limit_expr_on_day(txn.upper_limit, "day")
             call_expr = self._limit_expr_on_day(txn.call_limit, "day")
             self.emit(f"    _caps = [_c for _c in ({upper_expr}, {call_expr}, _cum_rem) if _c is not None]")
-            self.emit("    _raw_cap = min(_caps) if _caps else float('inf')")
+            self.emit("    _raw_cap = min(_caps, default=MAX_DAILY_APPORTIONMENT)")
             inactive_cond = f"{empty_path!r}"
             if txn.beg_date:
                 inactive_cond += f" or day < {txn.beg_date!r}"
@@ -535,9 +530,9 @@ class PythonPlanEmitter:
                 inactive_cond += f" or day > {txn.end_date!r}"
             self.emit(f"    if {inactive_cond}: _raw_cap = 0.0")
             self.emit(f"    if isnan(_raw_cap) or _raw_cap < 0.0 or ({is_group!r} and not isfinite(_raw_cap)):")
-            self.emit(f"        raise ValueError(f'Invalid allocation limit for \"{name}\" on {{day}}: {{_raw_cap}}')")
+            self.emit(f"        raise ValueError('Invalid allocation limit for ' + {name!r} + ' on ' + day + ': ' + str(_raw_cap))")
             self.emit(f"    {ref_slot} = _raw_cap")
-            self.emit(f"    {lim_slot} = min(_raw_cap, MAX_DAILY_APPORTIONMENT)")
+            self.emit(f"    {lim_slot} = _raw_cap")
 
         for txn in schedule.all_trxns:
             if not isinstance(txn, PathTrxn) or txn.is_slack:
@@ -567,6 +562,9 @@ class PythonPlanEmitter:
                 self.emit(f"    {self.slot_ref(acc_neg)} = -_delivery")
         self.emit("")
 
+    def emit_carryover(self):
+        layout = self.state_layout
+        schedule = self.checked.schedule
         self.emit("def _close_day(state, balances, used):")
         for txn in schedule.all_trxns:
             if isinstance(txn, PathTrxn) and txn.is_slack:
@@ -574,8 +572,8 @@ class PythonPlanEmitter:
             name = txn.id
             alloc_slot = self.slot_ref(layout.allocated[name])
             has_cum = txn.cumulative_limit is not None
-            debit_key = (schedule.get_from_zone(txn).id, txn.from_account) if isinstance(txn, PathTrxn) and schedule.ordered_paths.get(name) and txn.from_account else None
-            credit_key = (schedule.get_to_zone(txn).id, txn.to_account) if isinstance(txn, PathTrxn) and schedule.ordered_paths.get(name) and txn.to_account else None
+            debit_key = (schedule.get_from_zone(txn).id, txn.from_account) if isinstance(txn, PathTrxn) and schedule.ordered_paths.get(name) and txn.from_account is not None else None
+            credit_key = (schedule.get_to_zone(txn).id, txn.to_account) if isinstance(txn, PathTrxn) and schedule.ordered_paths.get(name) and txn.to_account is not None else None
             if not (has_cum or debit_key or credit_key):
                 continue
             self.emit(f"    _amt = max(0.0, {alloc_slot})")
@@ -589,14 +587,20 @@ class PythonPlanEmitter:
         self.emit("    return")
         self.emit("")
 
+    def emit_daily_report(self):
+        layout = self.state_layout
+        graph = self.checked.graph
+        schedule = self.checked.schedule
         self.emit("def _report_day(state, dates_by_lag):")
+        has_rows = False
         for txn in schedule.all_trxns:
             if not isinstance(txn, PathTrxn):
                 continue
             for leg in txn.path:
                 flow = graph.get_flow_by_id(leg.flow_id)
-                lag = int(checked.flow_lags[flow.id])
+                lag = self.checked.flow_lags[flow.id]
                 split = txn.is_slack and flow.from_zone in layout.natural_flow and flow.to_zone in layout.natural_flow
+                has_rows = True
                 self.emit(f"    _day = dates_by_lag[{lag}]")
                 if txn.is_slack:
                     m_slot = self.slot_ref(layout.measurements[flow.id])
@@ -605,7 +609,7 @@ class PythonPlanEmitter:
                     a_slot = self.slot_ref(layout.allocated[txn.id])
                     c_slot = self.slot_ref(layout.flow_coefficients[txn.id, flow.id][0])
                     self.emit(f"    _amt = {a_slot} * {c_slot} / {_py_float(leg.factor)}")
-                self.emit(f"    if not isfinite(_amt): raise SolverError(f'Non-finite allocation for \"{txn.id}\" on {{_day}}')")
+                self.emit(f"    if not isfinite(_amt): raise SolverError('Non-finite allocation for ' + {txn.id!r} + ' on ' + _day)")
                 if split:
                     nf_slot = self.slot_ref(layout.flow_natural[flow.id])
                     self.emit(f"    _nf = {nf_slot}")
@@ -613,7 +617,8 @@ class PythonPlanEmitter:
                     self.emit(f"    yield (_day, {flow.id!r}, {txn.id + '_CPI'!r}, (_amt - _nf) * {_py_float(leg.factor)}, _amt > _nf, '')")
                 else:
                     self.emit(f"    yield (_day, {flow.id!r}, {txn.id!r}, _amt * {_py_float(leg.factor)}, {bool(leg.factor > 0)!r}, '')")
-        self.emit("    return")
+        if not has_rows:
+            self.emit("    return ()")
         self.emit("")
 
     def prepare_direct_formulas(self, operations):
@@ -865,7 +870,7 @@ class PythonPlanEmitter:
             self.emit(f"        x = _solve_lp(*{name}_rows(state), proportions=factors)")
             self.emit("        return max(0.0, x[-1]), 1")
             self.emit("    def blockers(state, active):")
-            self.emit(f"        return _lp_blockers(*{name}_rows(state), active)")
+            self.emit(f"        return _structural_blockers(*{name}_rows(state), active)")
             self.emit(f"    return _allocate_proportionally(state, {{{refs}}}, maximum, {commit}, blockers, sum_shares=sum)")
         self.emit("")
 
@@ -1022,9 +1027,7 @@ class PythonPlanEmitter:
 
     def emit_scalar_formula(self, operation: ScalarFormulaKernel, function_name: str, fallback_name: str):
         model = operation.model
-        needs_fallback = getattr(operation, "has_runtime_guards", True)
-        if needs_fallback:
-            self.emit_lp_binding(model, fallback_name)
+        self.emit_lp_binding(model, fallback_name)
         maximum_name = function_name + "_maximum_formula"
         source = self.rewrite_formula_source(operation.formula_source, maximum_name)
         self.emit(f"# Symbolically projected scalar formula for {list(model.updates)!r}")
@@ -1034,68 +1037,24 @@ class PythonPlanEmitter:
 
         scalar_name = function_name + "_scalar_maximum"
         self.emit(f"def {scalar_name}(state, factors):")
-        if needs_fallback:
-            self.emit("    try:")
-            self.emit(f"        return {maximum_name}(state, factors), 0")
-            self.emit("    except (FormulaGuardFailed, FormulaEvaluationError, ArithmeticError, OverflowError):")
-            self.emit("        pass")
-            self.emit("    if len(factors) == 1 and next(iter(factors.values())) == 1.0:")
-            self.emit("        _name = next(iter(factors))")
-            self.emit(f"        _result = _solve_lp(*{fallback_name}_rows(state), weights={{_name: 1.0}})")
-            self.emit(f"        _index = {dict(zip(model.variables, range(len(model.variables))))!r}[_name]")
-            self.emit("        return max(0.0, float(_result[_index])), 1")
-            self.emit(f"    _result = _solve_lp(*{fallback_name}_rows(state), proportions=factors)")
-            self.emit("    return max(0.0, float(_result[-1])), 1")
-        else:
-            self.emit(f"    return {maximum_name}(state, factors), 0")
+        self.emit("    try:")
+        self.emit(f"        return {maximum_name}(state, factors), 0")
+        self.emit("    except (FormulaGuardFailed, FormulaEvaluationError, ArithmeticError):")
+        self.emit("        pass")
+        self.emit("    if len(factors) == 1 and next(iter(factors.values())) == 1.0:")
+        self.emit("        _name = next(iter(factors))")
+        self.emit(f"        _result = _solve_lp(*{fallback_name}_rows(state), weights={{_name: 1.0}})")
+        self.emit(f"        _index = {dict(zip(model.variables, range(len(model.variables))))!r}[_name]")
+        self.emit("        return max(0.0, float(_result[_index])), 1")
+        self.emit(f"    _result = _solve_lp(*{fallback_name}_rows(state), proportions=factors)")
+        self.emit("    return max(0.0, float(_result[-1])), 1")
         self.emit("")
 
         commit_name = self.emit_commit_function(model, function_name + "_commit")
         if isinstance(model.rule, Proportional):
             blockers_name = function_name + "_structural_blockers"
             self.emit(f"def {blockers_name}(state, active):")
-            self.emit("    _blocked = []")
-            self.emit("    _blocked_set = set()")
-            for name in operation.targets:
-                variable = model.variables[name]
-                if variable.upper is not None:
-                    self.emit(f"    if {name!r} in active and {self.scalar(variable.upper)} <= TOL:")
-                    self.emit(f"        _blocked.append({name!r}); _blocked_set.add({name!r})")
-            for index, constraint in enumerate(model.constraints):
-                coeff_entries = ", ".join(
-                    f"{name!r}: {self.scalar(coefficient)}"
-                    for name, coefficient in constraint.coefficients.items()
-                )
-                self.emit(f"    _coeffs_{index} = {{{coeff_entries}}}  # {constraint.name!r}")
-                self.emit(f"    _live_{index} = {{}}")
-                for name in constraint.coefficients:
-                    variable = model.variables[name]
-                    if variable.upper is None:
-                        self.emit(f"    _live_{index}[{name!r}] = _coeffs_{index}[{name!r}]")
-                    else:
-                        self.emit(f"    if {self.scalar(variable.upper)} > TOL:")
-                        self.emit(f"        _live_{index}[{name!r}] = _coeffs_{index}[{name!r}]")
-                if constraint.upper is not None:
-                    self.emit(f"    if {self.scalar(constraint.upper)} <= TOL and not any(c < -TOL for c in _live_{index}.values()):")
-                    emitted = False
-                    for name in operation.targets:
-                        if name in constraint.coefficients:
-                            emitted = True
-                            self.emit(f"        if {name!r} in active and {name!r} not in _blocked_set and _coeffs_{index}.get({name!r}, 0.0) > TOL:")
-                            self.emit(f"            _blocked.append({name!r}); _blocked_set.add({name!r})")
-                    if not emitted:
-                        self.emit("        pass")
-                if constraint.lower is not None:
-                    self.emit(f"    if -({self.scalar(constraint.lower)}) <= TOL and not any(c > TOL for c in _live_{index}.values()):")
-                    emitted = False
-                    for name in operation.targets:
-                        if name in constraint.coefficients:
-                            emitted = True
-                            self.emit(f"        if {name!r} in active and {name!r} not in _blocked_set and _coeffs_{index}.get({name!r}, 0.0) < -TOL:")
-                            self.emit(f"            _blocked.append({name!r}); _blocked_set.add({name!r})")
-                    if not emitted:
-                        self.emit("        pass")
-            self.emit("    return _blocked")
+            self.emit(f"    return _structural_blockers(*{fallback_name}_rows(state), active)")
             self.emit("")
 
         self.emit(f"def {function_name}(state):")
@@ -1636,6 +1595,8 @@ def _required_inflow(state, factor_slot, remaining):
 
         self.emit_embedded_data()
         self.emit_daily_bookkeeping()
+        self.emit_carryover()
+        self.emit_daily_report()
 
         if all_operations:
             self.emit(_DIRECT_SOURCE)

@@ -385,6 +385,10 @@ class SolverInput:
     external_natural_flows: dict[str, dict[str, float]] = field(default_factory=dict)
 
     def __post_init__(self):
+        self.validate_period()
+
+    def validate_period(self) -> None:
+        """Check that the simulation dates are covered by the measurements."""
         try:
             beg = date.fromisoformat(self.beg_date)
             end = date.fromisoformat(self.end_date)

@@ -1,7 +1,7 @@
 """Validate input data into pure immutable structures and assign runtime slots."""
 from collections import deque
 from collections.abc import Iterator, Mapping
-from copy import copy
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from math import inf, isclose
 from types import MappingProxyType
@@ -58,7 +58,7 @@ class NFOperations:
 
 @dataclass(frozen=True)
 class CheckedGraph:
-    """Immutable, validated view of the accounting graph."""
+    """Validated graph snapshot with read-only lookup tables."""
 
     zones: tuple[Zone, ...]
     interzone_flows: tuple[InterzoneFlow, ...]
@@ -95,7 +95,7 @@ class CheckedGraph:
 
 @dataclass(frozen=True)
 class CheckedSchedule:
-    """Immutable, validated transaction schedule and precomputed path lookups."""
+    """Validated schedule snapshot and read-only path lookups."""
 
     all_trxns: tuple[PathTrxn | TrxnGroup, ...]
     priority_paths: Mapping[str, tuple[float, ...]]
@@ -117,9 +117,14 @@ class CheckedSchedule:
 
 @dataclass(frozen=True)
 class CheckedInput:
-    """Complete immutable output of compile-time validation and precomputation."""
+    """Read-only compile-time tables and privately owned copies of input models."""
 
-    input: SolverInput
+    beg_date: str
+    end_date: str
+    measurement_begin: str
+    measurement_end: str
+    measurement_series: Mapping[str, tuple[float | None, ...]]
+    external_natural_flows: Mapping[str, Mapping[str, float]]
     graph: CheckedGraph
     schedule: CheckedSchedule
     zone_lags: Mapping[str, int]
@@ -371,7 +376,7 @@ def _build_checked_graph(raw_graph: AccountingGraph) -> CheckedGraph:
     if len(flow_ids) != len(set(flow_ids)):
         raise ValueError("Accounting graph contains duplicate interzone-flow IDs.")
 
-    zones = tuple(raw_graph.zones)
+    zones = tuple(deepcopy(raw_graph.zones))
     zones_by_id = {z.id: z for z in zones}
     zone_accounts: dict[tuple[str, str], ZoneAccount] = {}
 
@@ -414,7 +419,7 @@ def _build_checked_graph(raw_graph: AccountingGraph) -> CheckedGraph:
             else raw_flow.natural_flow_mode
         )
         flow_type = _resolve_implied_flow_type(raw_flow, from_type, to_type)
-        flow = replace(raw_flow, natural_flow_mode=nf_mode, flow_type=flow_type)
+        flow = replace(deepcopy(raw_flow), natural_flow_mode=nf_mode, flow_type=flow_type)
 
         normalized_flows.append(flow)
         outflows[flow.from_zone].append(flow)
@@ -512,20 +517,19 @@ def _build_checked_schedule(
 
     next_default = DEFAULT_TRXN_PRIORITY
 
-    def clone_with_priority(txn: PathTrxn | TrxnGroup) -> PathTrxn | TrxnGroup:
+    def assign_priority(node: PathTrxn | TrxnGroup) -> PathTrxn | TrxnGroup:
         nonlocal next_default
-        node = copy(txn)
         if not (isinstance(node, PathTrxn) and node.is_slack):
             if node.priority == DEFAULT_TRXN_PRIORITY:
                 node.priority = next_default
                 next_default += 1
         if isinstance(node, TrxnGroup):
-            node.children_trxns = [clone_with_priority(c) for c in txn.children_trxns]
-        elif isinstance(node, PathTrxn):
-            node.path = list(txn.path)
-        return node
+            for child in node.children_trxns:
+                assign_priority(child)
 
-    prepared: list[PathTrxn | TrxnGroup] = [clone_with_priority(t) for t in raw_txns]
+    prepared = deepcopy(raw_txns)
+    for txn in prepared:
+        assign_priority(txn)
     for flow in graph.interzone_flows:
         prepared.append(
             PathTrxn(
@@ -735,7 +739,8 @@ def check(
     *,
     max_daily_apportionment: float | None = None,
 ) -> CheckedInput:
-    """Validate ``SolverInput`` without mutating it and return frozen metadata."""
+    """Validate the input and take an independent snapshot for compilation."""
+    input.validate_period()
     graph = _build_checked_graph(input.accounting_graph)
     schedule = _build_checked_schedule(graph, input.txns)
     _validate_measurement_references(graph, input.measurements)
@@ -746,15 +751,18 @@ def check(
     if unknown:
         raise ValueError(f"Unknown boundary natural flow IDs: {sorted(unknown)}")
 
-    normalized_input = replace(
-        input,
-        accounting_graph=AccountingGraph(
-            zones=list(graph.zones),
-            interzone_flows=list(graph.interzone_flows),
-        ),
-    )
     return CheckedInput(
-        input=normalized_input,
+        beg_date=input.beg_date,
+        end_date=input.end_date,
+        measurement_begin=input.measurements.beg_date,
+        measurement_end=input.measurements.end_date,
+        measurement_series=MappingProxyType({
+            series.id: tuple(series.values) for series in input.measurements.series
+        }),
+        external_natural_flows=MappingProxyType({
+            name: MappingProxyType(dict(values))
+            for name, values in input.external_natural_flows.items()
+        }),
         graph=graph,
         schedule=schedule,
         zone_lags=zone_lags,
@@ -768,7 +776,7 @@ def check(
 
 def build_slots(checked: CheckedInput) -> RuntimeSlots:
     """Allocate a deterministic, immutable 1D ``RuntimeSlots`` layout."""
-    problem, graph, schedule = checked.input, checked.graph, checked.schedule
+    graph, schedule = checked.graph, checked.schedule
     transactions = {
         txn.id: txn
         for txn in schedule.all_trxns
@@ -914,7 +922,7 @@ def build_slots(checked: CheckedInput) -> RuntimeSlots:
             builder.specified_natural_flow[flow.id] = builder.add(
                 f"specified_natural_flow[{flow.id!r}]"
             )
-        if flow.id in problem.external_natural_flows:
+        if flow.id in checked.external_natural_flows:
             builder.boundary_natural_flow[flow.id] = builder.add(
                 f"boundary_natural_flow[{flow.id!r}]"
             )
@@ -929,7 +937,7 @@ def build_slots(checked: CheckedInput) -> RuntimeSlots:
             )
             builder.natural_flow[zone.id] = builder.add(f"remaining_nf[{zone.id!r}]")
 
-    boundary_flow_ids = set(problem.external_natural_flows)
+    boundary_flow_ids = set(checked.external_natural_flows)
     calculated_outflows_by_zone: dict[str, list[InterzoneFlow]] = {}
     for flow in graph.interzone_flows:
         if flow.natural_flow_mode != NaturalFlowMode.CALCULATED:

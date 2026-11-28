@@ -872,7 +872,6 @@ def compile_scalar_program(
         maximum_intermediate_rows=maximum_rows,
         final_rows=len(rows),
         guards=guards,
-        has_runtime_guards=bool(guards or context.positive_guards)
     )
 
 
@@ -911,7 +910,6 @@ class ScalarFormulaProgram:
     maximum_intermediate_rows: int
     final_rows: int
     guards: tuple[tuple[int, str, int], ...]
-    has_runtime_guards: bool = True
 
 def _walk_expr(expr: Expr, seen: set[Expr], slots: dict[int, SlotExpr], factors: set[str]):
     if expr in seen:

@@ -185,7 +185,6 @@ def try_compile_parent_group_formula(lp_model):
         program.source,
         maximum_intermediate_rows=program.maximum_intermediate_rows,
         final_formula_rows=program.final_rows,
-        has_runtime_guards=program.has_runtime_guards
     )
 
 
@@ -972,6 +971,5 @@ def try_compile_scalar_formula(lp_model, *, max_rows=5000, max_variables=None):
         program.source,
         maximum_intermediate_rows=program.maximum_intermediate_rows,
         final_formula_rows=program.final_rows,
-        has_runtime_guards=program.has_runtime_guards
     )
 

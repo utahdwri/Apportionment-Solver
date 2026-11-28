@@ -103,7 +103,6 @@ class ScalarFormulaKernel:
     formula_source: str
     maximum_intermediate_rows: int
     final_formula_rows: int
-    has_runtime_guards: bool = True
 
     @property
     def targets(self):
