@@ -14,7 +14,7 @@ credit, and replay.  Kernel objects are compile-time intermediate representation
 ## Basic use
 
 ```python
-from ut_water_apportionment.compile import compile
+from ut_water_apportionment import compile
 
 plan = compile(solver_input)
 

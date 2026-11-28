@@ -4,9 +4,9 @@
 
 
 ## 1. After-the-fact distribution accounting
-In Utah, water is distributed by priority in accordance with water rights. Accounting for this distribution is done after-the-fact because, in all but the most trivial cases, we do not know how much water is available to be diverted until we know how much water was actually diverted. Water users generally have a portfolio comprising many water rights and perhaps contracts for storage water. So measurements is not enough. Distribution accounting subdivides the water actually diverted into the components representing water diverted under each authorization. It colors or names the water that was moved through the system.
+In Utah, water is distributed by priority in accordance with water rights. Accounting for this distribution is done after-the-fact, after measurements of actual diversion rates are known. Water users generally have a portfolio containing many water rights and sometimes additional contracts for storage water. So measurements is not enough. Distribution accounting subdivides the water actually diverted into the components representing water diverted under each authorization. It colors or names the water that was moved through the system.
 
-The primary purpose of this accounting is to assess the degree that water is being distributed in accordance with priority. These results may also provide insights into the historical actual supply that a water right has recieved; this may be much lower than the paper entitlement in river systems with variable supplies.
+The primary purpose of this accounting is to assess the degree that water is being distributed in accordance with priority. These results may also provide insights into the historical actual supply that a water right has recieved; this may be much lower than the paper entitlement in river systems with variable flows.
 
 ## 2. Solver Input
 This tool performs after-the-fact accounting, calculating apportionments by water right or other authorizations for measured diversions. This accounting depends on the data described in the following subsections.

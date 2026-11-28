@@ -1,5 +1,6 @@
 import unittest
 from ut_water_apportionment import (
+    solve,
     compile,
     CompileOptions,
     AccountingGraph,
@@ -8,6 +9,7 @@ from ut_water_apportionment import (
     FlowMeasurement,
     FlowComponentsTypes,
     InterzoneFlow,
+    LossDefinition,
     MeasurementCollection,
     MeasurementSeries,
     SolverInput,
@@ -19,16 +21,9 @@ from ut_water_apportionment import (
     ZoneAccount,
     ZoneTypes
 )
-from ut_water_apportionment.loss_models import LossDefinition
-from ut_water_apportionment.compile import UnsupportedBlockInput
+from ut_water_apportionment.state import UnsupportedBlockInput
 from ut_water_apportionment.models import NaturalFlowMode
 
-
-def solve(input: SolverInput, *, options:CompileOptions = CompileOptions(), check_expected_values: bool = False) -> SolverOutput:
-    """Run test_solver through the new block-LP compiler."""
-    return compile(input, options).solve(
-        check_expected_values=check_expected_values
-    )
 
 # In case I want to see messages in the console:
 import logging
@@ -50,7 +45,7 @@ def parse_solver_input_from_dict(
     from enum import Enum
 
     # Add these imports if they aren't already imported in this module:
-    from ut_water_apportionment.loss_models import (
+    from ut_water_apportionment.models import (
         LossDefinition,
         LossInterval,
         LossCurvePoint,
@@ -738,7 +733,7 @@ class HelperUtilitiesTests(unittest.TestCase):
     def test_loop_through_date_range(self):
         """Test that the function that helps loop through days works as
         expected."""
-        from ut_water_apportionment.compile.runtime import _loop_through_date_range
+        from ut_water_apportionment.runtime import _loop_through_date_range
 
         results = [d for d in _loop_through_date_range('2026-01-01',
                                                       '2026-01-05')]
@@ -3355,49 +3350,4 @@ class TestGroupUnwind(unittest.TestCase):
             end_date=DAY,
         )
         solve(input, check_expected_values=True)
-
-
-class RealProblems(unittest.TestCase):
-    """When the solver doesn't work in the wild, copy the inputs and add a
-    test case here before fixing it."""
-
-    def test_lake_fork_01(self):
-        """Can this problem be solved w/o an exception?
-
-        """
-        import json
-        from pathlib import Path
-
-        filepath = Path("tests") / "test_files" / "lakefork_input.json"
-        with open(filepath, 'r') as file:
-            input_dict = json.load(file)
-        input = parse_solver_input_from_dict(input_dict)
-        solve(input)
-
-    def test_lake_fork_02(self):
-        """Can this problem be solved w/o an exception?
-
-        """
-        import json
-        from pathlib import Path
-
-        filepath = Path("tests") / "test_files" / "lakefork_input_20240328.json"
-        with open(filepath, 'r') as file:
-            input_dict = json.load(file)
-        input = parse_solver_input_from_dict(input_dict)
-        solve(input)
-
-    def test_feron(self):
-        """Can this problem be solved w/o an exception?
-
-        """
-        import json
-        from pathlib import Path
-
-        filepath = Path("tests") / "test_files" / "feron_input.json"
-        with open(filepath, 'r') as file:
-            input_dict = json.load(file)
-        input = parse_solver_input_from_dict(input_dict)
-
-        results = solve(input)
 

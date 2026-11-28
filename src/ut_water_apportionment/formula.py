@@ -29,7 +29,6 @@ guard lets the surrounding kernel use its exact LP fallback.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
 
 from .lp import BlockLP, Slot
 
@@ -353,7 +352,7 @@ def _add_scaled_dicts(
 ) -> dict[str, Expr]:
     names = set(a) | set(b)
     result = {}
-    for name in names:
+    for name in sorted(names):
         if name == eliminated:
             continue
         expression = add_expr(
@@ -873,6 +872,7 @@ def compile_scalar_program(
         maximum_intermediate_rows=maximum_rows,
         final_rows=len(rows),
         guards=guards,
+        has_runtime_guards=bool(guards or context.positive_guards)
     )
 
 
@@ -911,15 +911,7 @@ class ScalarFormulaProgram:
     maximum_intermediate_rows: int
     final_rows: int
     guards: tuple[tuple[int, str, int], ...]
-
-    def compile(self) -> Callable:
-        namespace = {
-            'FormulaGuardFailed': FormulaGuardFailed,
-            'FormulaEvaluationError': FormulaEvaluationError,
-        }
-        exec(compile(PROJECTED_ROW_SOURCE + self.source, '<scalar-formula>', 'exec'), namespace)
-        return namespace['maximum']
-
+    has_runtime_guards: bool = True
 
 def _walk_expr(expr: Expr, seen: set[Expr], slots: dict[int, SlotExpr], factors: set[str]):
     if expr in seen:

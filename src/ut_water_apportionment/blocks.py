@@ -1,16 +1,13 @@
-import builtins
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import isfinite
-from typing import Callable
 
-from ..models import PathTrxn, SolverInput, TrxnGroup, ZoneTypes
-from ..trxn_schedule import prepare_transaction_priorities, transactions_with_priority_paths
-from .kernel import (
-    CompiledKernel, compile_direct_kernel, compile_lp_kernel,
-    compile_proportional_kernel, compile_scalar_formula_kernel,
+from .models import PathTrxn, TrxnGroup, ZoneTypes
+from .lp import (
+    CompiledKernel, DirectCalculationKernel, LPKernel,
+    ProportionalCalculationKernel, ScalarFormulaKernel,
 )
 from .lp import BlockLP, Constraint, Maximize, Proportional, Slot, Variable
-from .state import RuntimeStateLayout, build_runtime_state_layout
+from .state import RuntimeSlots
 
 
 @dataclass
@@ -58,51 +55,7 @@ class CompiledOperation:
         return (self.primary, self.counterflow.operation)
 
 
-@dataclass
-class CompiledPlan:
-    state_layout: RuntimeStateLayout
-    operations: list[CompiledOperation]
-
-    source: str = field(init=False)
-    executor: Callable[..., int] = field(init=False)
-
-
-    def __post_init__(self):
-        # CompiledOperation objects are compile-time IR. Lower them once to one
-        # readable Python module; this exact source is both returned by code()
-        # and exec'd.
-        from .codegen import generate_plan_source
-        generated = generate_plan_source(self.operations, self.state_layout)
-        self.source = generated.source
-        self.executor = self._compile_generated_python(
-            self.source, generated.namespace
-        )
-
-
-    def __str__(self):
-        return self.source
-
-
-    def code(self):
-        """The actual executable daily routine, including its block definitions."""
-        return self.source
-
-
-    def solve(self, measurements=None, *, check_expected_values=False):
-        """Execute on the input period using a fresh runtime for each call."""
-        from .runtime import solve_plan
-        return solve_plan(self, measurements, check_expected_values=check_expected_values)
-
-
-    def _compile_generated_python(self, source, namespace=None) -> Callable[..., int]:
-        """Return a function that accepts arbitrary arguments and returns an integer."""
-        namespace = {} if namespace is None else dict(namespace)
-        bytecode = builtins.compile(source, '<compiled-apportionment-plan>', 'exec')
-        exec(bytecode, namespace)
-        return namespace['execute']
-
-
-@dataclass
+@dataclass(frozen=True)
 class CompileOptions:
     max_daily_apportionment: float | None = None
     compile_to_formulas: bool = True
@@ -110,35 +63,20 @@ class CompileOptions:
     max_formula_variables: int | None = 200
 
 
-def compile(
-    input: SolverInput,
-    options: CompileOptions = CompileOptions(),
-) -> CompiledPlan:
-    """Take solver input and compile code that will calculate apportionments."""
-
-    state_layout = build_runtime_state_layout(
-        input, max_daily_apportionment=options.max_daily_apportionment
-    )
+def build_priority_block_operations(checked, slots, options):
     operations = []
 
-    schedule = state_layout.schedule
+    schedule = checked.schedule
     scheduled = ((txn, schedule.priority_paths[txn.id]) for txn in schedule.all_trxns)
     for block in _priority_blocks(scheduled):
-        model = build_block_lp(state_layout.input, block, state_layout)
+        model = build_block_lp(checked, block, slots)
         primary = compile_block(model, options)
         counterflow = None
 
-        '''Counterflow is part of the ordinary priority-block calculation.  A block
-        first consumes directly measured directional capacity and, when that
-        capacity is exhausted, may immediately run a signed counterflow
-        completion using future opposite-direction transactions as feasibility
-        witnesses.  The same block function is used again after spill credits are
-        added; there is no separate counterflow formulation.'''
-        if _block_needs_counterflow(block, state_layout):
-            counterflow_model = build_block_lp(
-                state_layout.input, block, state_layout, counterflow=True
-            )
-            gates, normalize = _counterflow_runtime_metadata(block, state_layout)
+        # Only an exhausted bidirectional storage endpoint needs a second solve.
+        gates, normalize = _counterflow_runtime_metadata(block, checked, slots)
+        if gates:
+            counterflow_model = build_block_lp(checked, block, slots, counterflow=True)
             counterflow = CounterflowCompletion(
                 operation=compile_block(counterflow_model, options),
                 gate_slots=gates,
@@ -147,31 +85,11 @@ def compile(
 
         operations.append(CompiledOperation(primary, counterflow))
 
-    return CompiledPlan(state_layout, operations)
-
-
-def _block_needs_counterflow(block: PriorityBlock, layout: RuntimeStateLayout) -> bool:
-    """Whether a target block can require bidirectional storage counterflow."""
-    natural_types = {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
-    for target in block.trxns:
-        if isinstance(target, TrxnGroup):
-            continue
-        path = layout.schedule.ordered_paths[target.id]
-        if not path:
-            continue
-        from_zone = layout.schedule.get_from_zone(target)
-        to_zone = layout.schedule.get_to_zone(target)
-        if to_zone is not None and to_zone.type not in natural_types:
-            if layout.graph.get_flow_by_id(path[-1].flow_id).bidirectional:
-                return True
-        if from_zone is not None and from_zone.type not in natural_types:
-            if layout.graph.get_flow_by_id(path[0].flow_id).bidirectional:
-                return True
-    return False
+    return tuple(operations)
 
 
 def _counterflow_runtime_metadata(
-    block: PriorityBlock, layout: RuntimeStateLayout,
+    block: PriorityBlock, checked, layout: RuntimeSlots,
 ) -> tuple[tuple[tuple[Slot, Slot], ...], tuple[str, ...]]:
     """Return zero-net gate pairs and bidirectional flows to renormalize."""
     natural_types = {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
@@ -189,23 +107,23 @@ def _counterflow_runtime_metadata(
     for target in block.trxns:
         if not isinstance(target, PathTrxn):
             continue
-        path = layout.schedule.ordered_paths[target.id]
+        path = checked.schedule.ordered_paths[target.id]
         if not path:
             continue
         for item in path:
-            flow = layout.graph.get_flow_by_id(item.flow_id)
+            flow = checked.graph.get_flow_by_id(item.flow_id)
             if flow.bidirectional and item.flow_id not in normalize:
                 normalize.append(item.flow_id)
 
-        from_zone = layout.schedule.get_from_zone(target)
-        to_zone = layout.schedule.get_to_zone(target)
+        from_zone = checked.schedule.get_from_zone(target)
+        to_zone = checked.schedule.get_to_zone(target)
         if to_zone is not None and to_zone.type not in natural_types:
             item = path[-1]
-            if layout.graph.get_flow_by_id(item.flow_id).bidirectional:
+            if checked.graph.get_flow_by_id(item.flow_id).bidirectional:
                 add_gate(item)
         if from_zone is not None and from_zone.type not in natural_types:
             item = path[0]
-            if layout.graph.get_flow_by_id(item.flow_id).bidirectional:
+            if checked.graph.get_flow_by_id(item.flow_id).bidirectional:
                 add_gate(item)
 
     return tuple(gates), tuple(normalize)
@@ -213,7 +131,7 @@ def _counterflow_runtime_metadata(
 
 
 def compile_block(model: BlockLP, options: CompileOptions):
-    """"""
+    """Select the least general kernel that exactly represents this block."""
 
     if options.compile_to_formulas:
         for compiler in (try_compile_direct_calculation, try_compile_proportional_calculation):
@@ -237,7 +155,7 @@ def compile_block(model: BlockLP, options: CompileOptions):
         if operation is not None:
             return operation
 
-    return compile_lp_kernel(model)
+    return LPKernel(model)
 
 
 def try_compile_parent_group_formula(lp_model):
@@ -262,18 +180,13 @@ def try_compile_parent_group_formula(lp_model):
     except (FormulaUnsupported, ValueError, ArithmeticError, OverflowError):
         return None
 
-    return compile_scalar_formula_kernel(
+    return ScalarFormulaKernel(
         lp_model,
         program.source,
         maximum_intermediate_rows=program.maximum_intermediate_rows,
         final_formula_rows=program.final_rows,
+        has_runtime_guards=program.has_runtime_guards
     )
-
-
-def priority_blocks(input: SolverInput) -> list[PriorityBlock]:
-    """Sort classes by their ancestry so children immediately follow tied parents."""
-    prepared = prepare_transaction_priorities(input.txns)
-    return _priority_blocks(transactions_with_priority_paths(prepared))
 
 
 def _priority_blocks(transactions):
@@ -296,9 +209,9 @@ def _priority_blocks(transactions):
 
 
 def build_block_lp(
-        input: SolverInput,
+        checked,
         block: PriorityBlock,
-        state_layout: RuntimeStateLayout,
+        layout: RuntimeSlots,
         *,
         counterflow: bool = False,
     ) -> BlockLP:
@@ -333,7 +246,6 @@ def build_block_lp(
     The other variables are LP witnesses and disappear after the solve.
     """
 
-    layout = state_layout
 
     # ------------------------------------------------------------------
     # 1. Identify the target transactions and any auxiliary witness
@@ -348,7 +260,7 @@ def build_block_lp(
     for transaction in block.trxns:
         if transaction.id not in layout.transactions:
             raise ValueError(f"Unknown block transaction: {transaction.id!r}")
-        if layout.schedule.priority_paths[transaction.id] != class_path:
+        if checked.schedule.priority_paths[transaction.id] != class_path:
             raise ValueError(f"Priority mismatch for {transaction.id!r}")
 
     included = set(targets)
@@ -365,12 +277,12 @@ def build_block_lp(
     # children can demonstrate a feasible completion without committing it.
     unfinished = {}
     for group_id in layout.groups:
-        parent_path = layout.schedule.priority_paths[group_id]
+        parent_path = checked.schedule.priority_paths[group_id]
         if parent_path != class_path[:len(parent_path)] or len(parent_path) == len(class_path):
             continue
         group = layout.transactions[group_id]
         children = [child.id for child in group.children_trxns
-                    if layout.schedule.priority_paths[child.id] >= class_path]
+                    if checked.schedule.priority_paths[child.id] >= class_path]
         if children:
             unfinished[group_id] = children
             for child_id in children:
@@ -396,9 +308,9 @@ def build_block_lp(
             if not isinstance(transaction, PathTrxn):
                 continue
 
-            from_zone = layout.schedule.get_from_zone(transaction)
-            to_zone = layout.schedule.get_to_zone(transaction)
-            path = layout.schedule.ordered_paths[name]
+            from_zone = checked.schedule.get_from_zone(transaction)
+            to_zone = checked.schedule.get_to_zone(transaction)
+            path = checked.schedule.ordered_paths[name]
             if not path:
                 continue
 
@@ -406,7 +318,7 @@ def build_block_lp(
                 ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS
             }:
                 item = path[-1]
-                flow = layout.graph.get_flow_by_id(item.flow_id)
+                flow = checked.graph.get_flow_by_id(item.flow_id)
                 if flow.bidirectional:
                     locked_flow_directions.setdefault(item.flow_id, set()).add(
                         1 if item.factor > 0 else -1
@@ -416,7 +328,7 @@ def build_block_lp(
                 ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS
             }:
                 item = path[0]
-                flow = layout.graph.get_flow_by_id(item.flow_id)
+                flow = checked.graph.get_flow_by_id(item.flow_id)
                 if flow.bidirectional:
                     storage_outflow_directions.setdefault(item.flow_id, set()).add(
                         1 if item.factor > 0 else -1
@@ -441,20 +353,20 @@ def build_block_lp(
                 continue
             visited.add(key)
             witnesses = counterflow_witnesses.setdefault(key, [])
-            for transaction, item in layout.schedule.lookup_flow_trxns[flow_id]:
+            for transaction, item in checked.schedule.lookup_flow_trxns[flow_id]:
                 name = transaction.id
                 if (name not in layout.transactions
-                        or layout.schedule.priority_paths[name] < class_path
+                        or checked.schedule.priority_paths[name] < class_path
                         or (1 if item.factor > 0 else -1) != -target_direction):
                     continue
                 included.add(name)
-                path = layout.schedule.ordered_paths[name]
+                path = checked.schedule.ordered_paths[name]
                 index = next(i for i, leg in enumerate(path) if leg.flow_id == flow_id)
                 witnesses.append((name, index))
                 endpoints = (
-                    (layout.schedule.get_from_zone(transaction), path[0],
+                    (checked.schedule.get_from_zone(transaction), path[0],
                      storage_outflow_directions),
-                    (layout.schedule.get_to_zone(transaction), path[-1],
+                    (checked.schedule.get_to_zone(transaction), path[-1],
                      locked_flow_directions),
                 )
                 for zone, endpoint, endpoint_directions in endpoints:
@@ -463,7 +375,7 @@ def build_block_lp(
                     if (zone is None
                             or zone.type in {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
                             or endpoint.flow_id == flow_id
-                            or not layout.graph.get_flow_by_id(endpoint.flow_id).bidirectional):
+                            or not checked.graph.get_flow_by_id(endpoint.flow_id).bidirectional):
                         continue
                     direction = 1 if endpoint.factor > 0 else -1
                     endpoint_directions.setdefault(endpoint.flow_id, set()).add(direction)
@@ -484,8 +396,8 @@ def build_block_lp(
             target = layout.transactions[target_name]
             if not isinstance(target, PathTrxn):
                 continue
-            to_zone = layout.schedule.get_to_zone(target)
-            path = layout.schedule.ordered_paths[target_name]
+            to_zone = checked.schedule.get_to_zone(target)
+            path = checked.schedule.ordered_paths[target_name]
             if (
                 to_zone is None
                 or to_zone.type in {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
@@ -493,7 +405,7 @@ def build_block_lp(
             ):
                 continue
             item = path[-1]
-            flow = layout.graph.get_flow_by_id(item.flow_id)
+            flow = checked.graph.get_flow_by_id(item.flow_id)
             if not flow.bidirectional:
                 continue
             target_direction = 1 if item.factor > 0 else -1
@@ -576,7 +488,7 @@ def build_block_lp(
             transaction = layout.transactions[name]
             if not isinstance(transaction, PathTrxn):
                 continue
-            for item in layout.schedule.ordered_paths[name]:
+            for item in checked.schedule.ordered_paths[name]:
                 if item.factor > 0:
                     direction = "forward"
                     capacity = layout.measurement_forward_remaining[item.flow_id]
@@ -607,8 +519,8 @@ def build_block_lp(
             transaction = layout.transactions[name]
             if not isinstance(transaction, PathTrxn):
                 continue
-            for item in layout.schedule.ordered_paths[name]:
-                flow = layout.graph.get_flow_by_id(item.flow_id)
+            for item in checked.schedule.ordered_paths[name]:
+                flow = checked.graph.get_flow_by_id(item.flow_id)
                 if not flow.bidirectional:
                     if item.factor < 0:
                         # As in the direct stage, a negative accounting
@@ -689,7 +601,7 @@ def build_block_lp(
         transaction = layout.transactions[name]
         if not isinstance(transaction, PathTrxn):
             continue
-        source = layout.schedule.get_nf_zone_id(transaction)
+        source = checked.schedule.get_nf_zone_id(transaction)
         if source is None:
             continue
         for zone in layout.natural_flow:
@@ -728,7 +640,7 @@ def build_block_lp(
             continue
 
         if transaction.from_account is not None:
-            from_zone = layout.schedule.get_from_zone(transaction)
+            from_zone = checked.schedule.get_from_zone(transaction)
             if from_zone is None:
                 raise ValueError(f"Cannot resolve source zone for {name!r}")
             key = (from_zone.id, transaction.from_account)
@@ -741,7 +653,7 @@ def build_block_lp(
                 set_coefficient(constraint_name, name, 1.0)
 
         if transaction.to_account is not None:
-            to_zone = layout.schedule.get_to_zone(transaction)
+            to_zone = checked.schedule.get_to_zone(transaction)
             if to_zone is None:
                 raise ValueError(f"Cannot resolve destination zone for {name!r}")
             key = (to_zone.id, transaction.to_account)
@@ -841,7 +753,7 @@ def build_block_lp(
         else:
             # Allocating a path transaction consumes measured-flow and natural-
             # flow residuals using the negative counterpart of each coefficient.
-            for item in layout.schedule.ordered_paths[name]:
+            for item in checked.schedule.ordered_paths[name]:
                 signed, negated = layout.flow_coefficients[name, item.flow_id]
 
                 # Signed physical residual: residual -= signed_flow.
@@ -853,7 +765,7 @@ def build_block_lp(
                 # the final signed residual after the completion kernel returns.
                 # Ordinary one-way reaches are not counterflow edges, so they
                 # continue to consume forward capacity incrementally.
-                flow = layout.graph.get_flow_by_id(item.flow_id)
+                flow = checked.graph.get_flow_by_id(item.flow_id)
                 if not counterflow or not flow.bidirectional:
                     if item.factor > 0:
                         effects[layout.measurement_forward_remaining[item.flow_id]] = negated
@@ -861,7 +773,7 @@ def build_block_lp(
                         effects[layout.measurement_reverse_remaining[item.flow_id]] = signed
 
             if transaction.from_account is not None:
-                from_zone = layout.schedule.get_from_zone(transaction)
+                from_zone = checked.schedule.get_from_zone(transaction)
                 if from_zone is None:
                     raise ValueError(f"Cannot resolve source zone for {name!r}")
                 key = (from_zone.id, transaction.from_account)
@@ -869,7 +781,7 @@ def build_block_lp(
                     effects[layout.account_out_remaining[key]] = -1.0
 
             if transaction.to_account is not None:
-                to_zone = layout.schedule.get_to_zone(transaction)
+                to_zone = checked.schedule.get_to_zone(transaction)
                 if to_zone is None:
                     raise ValueError(f"Cannot resolve destination zone for {name!r}")
                 key = (to_zone.id, transaction.to_account)
@@ -878,7 +790,7 @@ def build_block_lp(
                         layout.to_account_coefficients[name][1]
                     )
 
-            source = layout.schedule.get_nf_zone_id(transaction)
+            source = checked.schedule.get_nf_zone_id(transaction)
             if source is not None:
                 for zone in layout.natural_flow:
                     effects[layout.natural_flow[zone]] = (
@@ -931,7 +843,7 @@ def try_compile_direct_calculation(lp_model):
     if set(lp_model.updates) - {name}:
         return None
 
-    return compile_direct_kernel(lp_model)
+    return DirectCalculationKernel(lp_model)
 
 
 def try_compile_proportional_calculation(lp_model):
@@ -965,7 +877,7 @@ def try_compile_proportional_calculation(lp_model):
     if set(lp_model.updates) - targets:
         return None
 
-    for name in targets:
+    for name in sorted(targets):
         variable = lp_model.variables[name]
         if isinstance(variable.lower, Slot):
             return None
@@ -1005,7 +917,7 @@ def try_compile_proportional_calculation(lp_model):
     if coefficient_slots & updated_slots:
         return None
 
-    return compile_proportional_kernel(lp_model)
+    return ProportionalCalculationKernel(lp_model)
 
 
 def try_compile_scalar_formula(lp_model, *, max_rows=5000, max_variables=None):
@@ -1055,10 +967,11 @@ def try_compile_scalar_formula(lp_model, *, max_rows=5000, max_variables=None):
     except (FormulaTooLarge, FormulaUnsupported, ValueError, ArithmeticError, OverflowError):
         return None
 
-    return compile_scalar_formula_kernel(
+    return ScalarFormulaKernel(
         lp_model,
         program.source,
         maximum_intermediate_rows=program.maximum_intermediate_rows,
         final_formula_rows=program.final_rows,
+        has_runtime_guards=program.has_runtime_guards
     )
 

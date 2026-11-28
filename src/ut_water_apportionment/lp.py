@@ -74,3 +74,44 @@ class BlockLP:
     #
     # Positive coefficients add; negative coefficients subtract.
     updates: dict[str, dict[Slot, Scalar]] = field(default_factory=dict)
+
+
+
+
+
+
+
+@dataclass(frozen=True)
+class DirectCalculationKernel:
+    model: BlockLP
+
+    @property
+    def name(self):
+        return next(iter(self.model.variables))
+
+@dataclass(frozen=True)
+class ProportionalCalculationKernel:
+    model: BlockLP
+
+    @property
+    def targets(self):
+        return tuple(self.model.rule.reference_cfs)
+
+@dataclass(frozen=True)
+class ScalarFormulaKernel:
+    model: BlockLP
+    formula_source: str
+    maximum_intermediate_rows: int
+    final_formula_rows: int
+    has_runtime_guards: bool = True
+
+    @property
+    def targets(self):
+        rule = self.model.rule
+        return tuple(rule.coefficients if isinstance(rule, Maximize) else rule.reference_cfs)
+
+@dataclass(frozen=True)
+class LPKernel:
+    model: BlockLP
+
+CompiledKernel = DirectCalculationKernel | ProportionalCalculationKernel | ScalarFormulaKernel | LPKernel

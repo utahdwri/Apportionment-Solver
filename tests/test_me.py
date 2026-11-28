@@ -19,7 +19,6 @@ from ut_water_apportionment import (
     ZoneAccount,
     ZoneTypes
 )
-from ut_water_apportionment.loss_models import LossDefinition
 
 
 

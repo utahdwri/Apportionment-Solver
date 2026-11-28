@@ -4,7 +4,6 @@ from ut_water_apportionment import (
     SolverInput,
     SolverOutput,
 )
-from ut_water_apportionment.loss_models import LossDefinition
 
 
 def solve(input: SolverInput, *, check_expected_values: bool = False) -> SolverOutput:
@@ -25,9 +24,7 @@ def solve(input: SolverInput, *, check_expected_values: bool = False) -> SolverO
 
     #return
 
-    results = compiled_system.solve(
-        check_expected_values=check_expected_values
-    )
+    results = compiled_system.solve()
 
     print(f'Execute Time: {perf_counter() - t0}')
 
