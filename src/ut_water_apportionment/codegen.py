@@ -1474,14 +1474,10 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    return")
         self.emit("")
 
-    def emit_spill_credit_function(self):
-        self.emit("def _apply_spill_credits(state):")
+    def emit_spill_credit_function(self, name, spill_ops):
+        self.emit(f"def {name}(state):")
         self.emit("    _total_credit = 0.0")
-        if not self.spill_ops:
-            self.emit("    return 0.0")
-            self.emit("")
-            return
-        for spill in self.spill_ops:
+        for spill in spill_ops:
             available = self.slot_names[spill.available.index]
             capacity = self.slot_names[spill.directional_capacity.index]
             self.emit(f"    # Spill/import credit on {spill.flow_id!r} into {spill.receiving_zone!r}")
@@ -1498,13 +1494,42 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    return _total_credit")
         self.emit("")
 
+    def emit_spill_schedule(self, operations):
+        """Return spill function names indexed by number of completed blocks."""
+        end_of_sweep = len(operations)
+        delivery_blocks = {}
+        for completed, operation in enumerate(operations, start=1):
+            model = operation.primary.model
+            # A coupled block can have provisional blockers and later witnesses.
+            if operation.counterflow is None and len(model.variables) == len(model.updates) == 1:
+                delivery_blocks[next(iter(model.updates))] = completed
+
+        credits_after = {}
+        for spill in self.spill_ops:
+            completed = end_of_sweep
+            if spill.delivery_claimants is not None:
+                completed = max(
+                    (delivery_blocks.get(name, end_of_sweep) for name in spill.delivery_claimants),
+                    default=0,
+                )
+            credits_after.setdefault(completed, []).append(spill)
+
+        schedule = {}
+        for completed, spill_ops in credits_after.items():
+            if completed == end_of_sweep:
+                name = "_apply_spill_credits"
+            else:
+                name = f"_apply_spill_credits_after_{completed}_blocks"
+            self.emit_spill_credit_function(name, spill_ops)
+            schedule[completed] = name
+        return schedule
+
     def emit_natural_flow_program(self):
         self.emit_loss_transform_functions()
         self.emit_nf_route_selectors()
         self.emit_nf_calculated_loss_functions()
         self.emit_nf_routing_coefficient_functions()
         self.emit_nf_initialization()
-        self.emit_spill_credit_function()
 
     def emit_lp(self, operation: LPKernel, function_name: str):
         self.emit_commented_lp(operation.model)
@@ -1610,6 +1635,7 @@ def _required_inflow(state, factor_slot, remaining):
 
         self.prepare_direct_formulas(all_operations)
         self.emit_natural_flow_program()
+        spill_schedule = self.emit_spill_schedule(operations)
 
         block_names = []
         for index, compiled_operation in enumerate(operations):
@@ -1665,10 +1691,12 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    _validate_direct_inputs(state)")
         self.emit("    lp_solves = 0")
         self.emit("")
-        for fn in block_names:
+        if 0 in spill_schedule:
+            self.emit(f"    {spill_schedule[0]}(state)")
+        for completed, fn in enumerate(block_names, start=1):
             self.emit(f"    lp_solves += {fn}(state)")
-        self.emit("")
-        self.emit("    _apply_spill_credits(state)")
+            if completed in spill_schedule:
+                self.emit(f"    {spill_schedule[completed]}(state)")
         if self.spill_ops:
             self.emit("")
             for fn in block_names:

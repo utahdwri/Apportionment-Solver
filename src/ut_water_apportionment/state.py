@@ -37,6 +37,8 @@ class SpillCreditSpec:
     receiving_zone: str
     available: Slot
     directional_capacity: Slot
+    # None defers this edge to the end of the sweep. An empty tuple means no claims.
+    delivery_claimants: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1061,10 +1063,39 @@ def build_nf_operations(
     )
 
 
+def _early_spill_claimants(
+    flow: InterzoneFlow, checked: CheckedInput, layout: RuntimeSlots,
+) -> tuple[str, ...] | None:
+    """Identify measured releases that can be settled during the first sweep."""
+    if (
+        flow.flow_type != FlowComponentsTypes.OBSERVATION
+        or flow.natural_flow_mode != NaturalFlowMode.ZERO
+        or flow.id in checked.external_natural_flows
+    ):
+        return None
+
+    schedule = checked.schedule
+    claimants = tuple(
+        txn.id for txn, _ in schedule.lookup_flow_trxns[flow.id] if not txn.is_slack
+    )
+    for name in claimants:
+        path = schedule.ordered_paths[name]
+        # A standalone delivery out of storage, on forward one-way legs,
+        # draws on path and account capacities that can only decrease.
+        if name in layout.parents or path[0].flow_id != flow.id:
+            return None
+        if any(
+            leg.factor <= 0 or checked.graph.get_flow_by_id(leg.flow_id).bidirectional
+            for leg in path
+        ):
+            return None
+    return claimants
+
+
 def build_spill_operations(
     checked: CheckedInput, layout: RuntimeSlots
 ) -> tuple[SpillCreditSpec, ...]:
-    """Identify residual non-natural -> stream directions for post-sweep NF credit."""
+    """Identify spill credit directions and which release claims can settle early."""
     graph = checked.graph
     natural_types = {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
     credits: list[SpillCreditSpec] = []
@@ -1096,6 +1127,7 @@ def build_spill_operations(
                 receiving_zone=receiving_zone,
                 available=layout.measurement_available[flow.id],
                 directional_capacity=directional,
+                delivery_claimants=_early_spill_claimants(flow, checked, layout),
             )
         )
     return tuple(credits)
