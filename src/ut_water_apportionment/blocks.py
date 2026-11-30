@@ -18,43 +18,12 @@ class PriorityBlock:
 
 
 @dataclass(frozen=True)
-class CounterflowCompletion:
-    """Optional second stage of one compiled priority-block operation.
-
-    ``operation`` proves and commits any additional allocation supported by
-    simultaneous opposite-direction flow.
-
-    ``gate_slots`` identifies the directional residuals that must be exhausted
-    before that completion is useful, and
-
-    ``normalize_flows`` identifies cached directional residuals
-    that must be rebuilt from their signed residual after it executes.
-    """
-
-    operation: CompiledKernel
-    gate_slots: tuple[tuple[Slot, Slot], ...] = ()
-    normalize_flows: tuple[str, ...] = ()
-    # If these endpoints are all balanced at entry, solve the class jointly.
-    joint_gate_slots: tuple[tuple[Slot, Slot], ...] = ()
-
-
-@dataclass(frozen=True)
 class CompiledOperation:
-    """One complete priority-block calculation.
+    """A priority-block kernel and the signed flows it must renormalize."""
 
-    A block always has one primary kernel and may have a counterflow
-    completion.  Counterflow is seperated out and used only as needed
-    for faster performance.
-    """
-
-    primary: CompiledKernel
-    counterflow: CounterflowCompletion | None = None
-
-    def kernels(self) -> tuple[CompiledKernel, ...]:
-        """Return every compiled kernel owned by this operation."""
-        if self.counterflow is None:
-            return (self.primary,)
-        return (self.primary, self.counterflow.operation)
+    kernel: CompiledKernel
+    normalize_flows: tuple[str, ...] = ()
+    opposing_residuals: tuple[tuple[Slot, Slot], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -99,21 +68,22 @@ def build_priority_block_operations(checked, slots, options):
         if joint and parent_award:
             joint_groups.add(targets[0].id)
 
-        primary = compile_block(build_block_lp(checked, block, slots), options)
-        direct_endpoints = _counterflow_endpoints((txn.id for txn in block.trxns), checked, slots)
-        gates = _counterflow_gates(direct_endpoints, slots)
-        counterflow = None
-        if gates or joint:
-            counterflow_model = build_block_lp(
-                checked, block, slots, counterflow=True, include_group_endpoints=joint,
-            )
-            counterflow = CounterflowCompletion(
-                operation=compile_block(counterflow_model, options),
-                gate_slots=gates,
-                normalize_flows=_counterflow_normalize_flows(block, checked),
-                joint_gate_slots=_counterflow_gates(endpoints, slots) if joint else (),
-            )
-        operations.append(CompiledOperation(primary, counterflow))
+        target_ids = tuple(txn.id for txn in targets)
+        endpoint_ids = sorted(included) if joint else target_ids
+        opposing_residuals = tuple(dict.fromkeys(
+            (slots.limits[name],
+             (slots.measurement_reverse_remaining if leg.factor > 0
+              else slots.measurement_forward_remaining)[leg.flow_id])
+            for name in endpoint_ids
+            for leg, _ in _counterflow_endpoints((name,), checked, slots)
+        ))
+        # Consider signed counterflow before committing any awards in the block.
+        counterflow = joint or bool(opposing_residuals)
+        model = build_block_lp(
+            checked, block, slots, counterflow=counterflow, include_group_endpoints=joint,
+        )
+        normalize_flows = _counterflow_normalize_flows(block, checked) if counterflow else ()
+        operations.append(CompiledOperation(compile_block(model, options), normalize_flows, opposing_residuals))
 
     return tuple(operations)
 
@@ -135,14 +105,6 @@ def _counterflow_endpoints(names, checked, layout):
             if zone is not None and zone.type not in natural_types:
                 if checked.graph.get_flow_by_id(leg.flow_id).bidirectional:
                     yield leg, inflow
-
-
-def _counterflow_gates(endpoints, layout) -> tuple[tuple[Slot, Slot], ...]:
-    return tuple(dict.fromkeys(
-        (layout.measurement_forward_remaining[leg.flow_id],
-         layout.measurement_reverse_remaining[leg.flow_id])
-        for leg, _ in endpoints
-    ))
 
 
 def _counterflow_normalize_flows(block, checked) -> tuple[str, ...]:
@@ -452,16 +414,19 @@ def build_block_lp(
             for flow_id, directions in source.items():
                 combined_directions.setdefault(flow_id, set()).update(directions)
         for flow_id, directions in combined_directions.items():
+            # If both directions are modeled, measured-direction transactions
+            # can use the opening residual. Only the unused portion is slack.
+            fixed = len(directions) == 1
             if 1 in directions:
                 name = f"__counterflow_existing_reverse__[{flow_id!r}]"
                 slot = layout.measurement_reverse_remaining[flow_id]
                 counterflow_residual_variables[(flow_id, -1)] = name
-                variables[name] = Variable(lower=slot, upper=slot)
+                variables[name] = Variable(lower=slot if fixed else 0.0, upper=slot)
             if -1 in directions:
                 name = f"__counterflow_existing_forward__[{flow_id!r}]"
                 slot = layout.measurement_forward_remaining[flow_id]
                 counterflow_residual_variables[(flow_id, 1)] = name
-                variables[name] = Variable(lower=slot, upper=slot)
+                variables[name] = Variable(lower=slot if fixed else 0.0, upper=slot)
 
     # Build constraints incrementally, in the same style as the legacy LP
     # builder: add a named row, then attach transaction coefficients to it.
@@ -771,7 +736,7 @@ def build_block_lp(
 
                 # Bidirectional counterflow edges freeze their directional
                 # capacity views while solving and are renormalized once from
-                # the final signed residual after the completion kernel returns.
+                # the final signed residual after the kernel returns.
                 # Ordinary one-way reaches are not counterflow edges, so they
                 # continue to consume forward capacity incrementally.
                 flow = checked.graph.get_flow_by_id(item.flow_id)

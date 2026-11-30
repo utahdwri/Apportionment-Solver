@@ -163,10 +163,16 @@ def _settle_priorities(rows, caps, refs, priority_classes, discovery):
             variable_bounds = np.vstack((variable_bounds, [0, np.inf]))
             objective = np.r_[np.zeros(len(cols)), -1.0]
 
+        options = {"primal_feasibility_tolerance": 1e-9, "dual_feasibility_tolerance": 1e-9}
         calls += 1
         result = linprog(objective, A_ub=constraints, b_ub=limits, bounds=variable_bounds,
-                         method="highs-ds", options={"primal_feasibility_tolerance": 1e-9,
-                                                     "dual_feasibility_tolerance": 1e-9})
+                         method="highs-ds", options=options)
+        if result.status == 2:
+            # Presolve can report infeasibility at a tight tolerance even
+            # when the original rows admit the previous round's solution.
+            calls += 1
+            result = linprog(objective, A_ub=constraints, b_ub=limits, bounds=variable_bounds,
+                             method="highs-ds", options={**options, "presolve": False})
         if not result.success:
             raise RuntimeError(f"Could not settle spill by priority: {result.message}")
         witness_feasible = True

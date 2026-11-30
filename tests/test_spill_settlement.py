@@ -112,6 +112,45 @@ class SpillSettlementTests(unittest.TestCase):
         )
         self.check_spill(problem, -8)
 
+    def test_spill_settlement_retries_infeasible_presolve(self):
+        from scipy.optimize import OptimizeResult, linprog
+
+        problem = river_problem(
+            [Zone("RES", ZoneTypes.STORAGE), Zone("USE", ZoneTypes.USE)],
+            [("RELEASE", "RES", -8), ("DIV", "USE", 10), ("OUTLET", "USE", 2)],
+            [
+                PathTrxn(name, priority=1, upper_limit=10,
+                         path=[TrxnPathItem("DIV", expected_values=[5])])
+                for name in ("A", "B")
+            ] + [
+                PathTrxn("DELIVERY", priority=2, upper_limit=2, path=[
+                    TrxnPathItem("RELEASE", factor=-1, expected_values=[-2]),
+                    TrxnPathItem("OUTLET", expected_values=[2]),
+                ]),
+            ],
+        )
+
+        # Reproduce the two HiGHS outcomes without depending on the version's
+        # presolver to exhibit the July 29 numerical failure.
+        calls = []
+
+        def report_infeasible_once(*args, **kwargs):
+            options = kwargs.get("options", {})
+            if options.get("dual_feasibility_tolerance") == 1e-9:
+                calls.append(options)
+                if len(calls) == 1:
+                    return OptimizeResult(status=2, success=False, message="Infeasible")
+            return linprog(*args, **kwargs)
+
+        with patch("scipy.optimize.linprog", side_effect=report_infeasible_once):
+            result = solve(problem, check_expected_values=True)
+
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(calls[1], {**calls[0], "presolve": False})
+        spill, = result.get_result_value(date=DAY, flow_id="RELEASE",
+                                         trxn_id="SLACK_RES_TO_RIVER_RELEASE")
+        self.assertAlmostEqual(spill.value, -6.0)
+
     def test_provo_nearly_tied_reported_group_totals(self):
         """A child-sum discrepancy of 5e-8 cfs cannot justify taking a peer's award.
 

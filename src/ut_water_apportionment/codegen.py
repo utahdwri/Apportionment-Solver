@@ -1511,9 +1511,9 @@ def _required_inflow(state, factor_slot, remaining):
         end_of_sweep = len(operations)
         delivery_blocks = {}
         for completed, operation in enumerate(operations, start=1):
-            model = operation.primary.model
+            model = operation.kernel.model
             # A coupled block can have provisional blockers and later witnesses.
-            if operation.counterflow is None and len(model.variables) == len(model.updates) == 1:
+            if not operation.normalize_flows and len(model.variables) == len(model.updates) == 1:
                 delivery_blocks[next(iter(model.updates))] = completed
 
         credits_after = {}
@@ -1610,7 +1610,7 @@ def _required_inflow(state, factor_slot, remaining):
     def emit_spill_settlement(self, operations, names, index, releases):
         """Emit the late-spill allocation using the discovered residual releases."""
         layout = self.state_layout
-        classes = [tuple(index[name] for name in op.primary.model.updates) for op in operations]
+        classes = [tuple(index[name] for name in op.kernel.model.updates) for op in operations]
 
         self.emit(getsource(_settle_priorities))
         self.emit("def _settle_spill(state, discovery):")
@@ -1651,7 +1651,7 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("        state[available] -= sign * release")
         self.emit("        state[capacity] -= release")
         for op in operations:
-            model = op.primary.model
+            model = op.kernel.model
             self.emit_commit(model, {name: f"awards[{index[name]}]" for name in model.updates})
         self.emit_counterflow_normalization(layout.measurement_reverse_remaining, "    ")
         self.emit("    return calls")
@@ -1744,19 +1744,8 @@ def _required_inflow(state, factor_slot, remaining):
             self.emit(f"{indent}{forward} = max(0.0, {available})")
             self.emit(f"{indent}{reverse} = max(0.0, -{available})")
 
-    def counterflow_gate_expression(self, gates, separator):
-        return separator.join(
-            f"(state[{self.slot_names[forward.index]}] <= TOL and "
-            f"state[{self.slot_names[reverse.index]}] <= TOL)"
-            for forward, reverse in gates
-        )
-
     def build(self, operations) -> str:
-        all_operations = tuple(
-            kernel
-            for operation in operations
-            for kernel in operation.kernels()
-        )
+        kernels = tuple(operation.kernel for operation in operations)
 
         self.emit('"""Standalone generated water apportionment solver."""')
         self.emit('__all__ = ["execute"]')
@@ -1784,17 +1773,17 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit_carryover()
         self.emit_daily_report()
 
-        if all_operations:
+        if kernels:
             self.emit(_DIRECT_SOURCE)
             self.emit("")
-        if any(isinstance(operation, ScalarFormulaKernel) for operation in all_operations):
+        if any(isinstance(operation, ScalarFormulaKernel) for operation in kernels):
             self.emit(PROJECTED_ROW_SOURCE.strip())
             self.emit("")
-        if any(isinstance(operation.model.rule, Proportional) for operation in all_operations):
+        if any(isinstance(operation.model.rule, Proportional) for operation in kernels):
             self.emit(_PROPORTIONAL_SOURCE)
             self.emit("")
 
-        self.prepare_direct_formulas(all_operations)
+        self.prepare_direct_formulas(kernels)
         self.emit_natural_flow_program()
         spill_schedule = self.emit_spill_schedule(operations)
         late_spill = any(completed > 0 for completed in spill_schedule)
@@ -1815,50 +1804,34 @@ def _required_inflow(state, factor_slot, remaining):
                 self.emit_spill_settlement(operations, names, index, releases)
 
         block_names = []
-        for index, compiled_operation in enumerate(operations):
-            operation = compiled_operation.primary
-            completion = compiled_operation.counterflow
-            primary_fn = f"_block_{index}_direct"
-            primary_ext = f"_block_{index}_direct_fallback"
+        for index, operation in enumerate(operations):
+            kernel = operation.kernel
+            block_name = f"_block_{index}"
+            block_names.append(block_name)
+            counterflow = operation.opposing_residuals or operation.normalize_flows
+            kernel_name = f"{block_name}_kernel" if counterflow else block_name
             self.emit("# " + "=" * 76)
-            self.emit(f"# BLOCK {index} direct stage: {list(operation.model.updates)!r} ({type(operation).__name__})")
+            self.emit(f"# BLOCK {index}: {list(kernel.model.updates)!r} ({type(kernel).__name__})")
             self.emit("# " + "=" * 76)
-            self.emit_operation(operation, primary_fn, primary_ext)
-
-            counterflow_fn = None
-            if completion is not None:
-                counterflow_operation = completion.operation
-                counterflow_fn = f"_block_{index}_counterflow"
-                counterflow_ext = f"_block_{index}_counterflow_fallback"
-                self.emit("# " + "=" * 76)
-                self.emit(f"# BLOCK {index} counterflow completion: {list(counterflow_operation.model.updates)!r} ({type(counterflow_operation).__name__})")
-                self.emit("# " + "=" * 76)
-                self.emit_operation(counterflow_operation, counterflow_fn, counterflow_ext)
-
-            block_fn = f"_block_{index}"
-            block_names.append(block_fn)
-            self.emit(f"def {block_fn}(state):")
-            if completion is not None and completion.joint_gate_slots:
-                # Make one proportional decision on balanced storage edges.
-                # Running the direct kernel first can consume a peer's share.
-                joint_expr = self.counterflow_gate_expression(completion.joint_gate_slots, " and ")
-                self.emit(f"    if {joint_expr}:")
-                self.emit(f"        lp_solves = {counterflow_fn}(state)")
-                self.emit_counterflow_normalization(completion.normalize_flows, "        ")
-                self.emit("        return lp_solves")
-            self.emit(f"    lp_solves = {primary_fn}(state)")
-            if completion is not None and completion.gate_slots:
-                gate_expr = self.counterflow_gate_expression(completion.gate_slots, " or ")
-                target_limit_expr = " or ".join(
-                    f"state[{self.slot_names[self.state_layout.limits[name].index]}] > TOL"
-                    for name in operation.model.updates
-                    if name in self.state_layout.limits
-                ) or "False"
-                self.emit(f"    if ({gate_expr}) and ({target_limit_expr}):")
-                self.emit(f"        lp_solves += {counterflow_fn}(state)")
-                self.emit_counterflow_normalization(completion.normalize_flows, "        ")
-            self.emit("    return lp_solves")
-            self.emit("")
+            self.emit_operation(kernel, kernel_name, f"{kernel_name}_fallback")
+            if counterflow:
+                self.emit(f"def {block_name}(state):")
+                if operation.opposing_residuals:
+                    self.emit("    # Assign outstanding measured flow before allocating against it.")
+                    self.emit("    deferred = {}")
+                    for limit, opposing in operation.opposing_residuals:
+                        limit_name = self.slot_names[limit.index]
+                        opposing_name = self.slot_names[opposing.index]
+                        self.emit(f"    if state[{opposing_name}] > TOL:")
+                        self.emit(f"        deferred.setdefault({limit_name}, state[{limit_name}])")
+                        self.emit(f"        state[{limit_name}] = 0.0")
+                self.emit(f"    lp_solves = {kernel_name}(state)")
+                if operation.opposing_residuals:
+                    self.emit("    for slot, limit in deferred.items():")
+                    self.emit("        state[slot] = limit")
+                self.emit_counterflow_normalization(operation.normalize_flows, "    ")
+                self.emit("    return lp_solves")
+                self.emit("")
 
         self.emit_direct_validation()
         self.emit("def _allocate_day(state, day):")
