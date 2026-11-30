@@ -35,716 +35,6 @@ logging.basicConfig(
 )
 
 
-def parse_solver_input_from_dict(
-        data: dict,
-        results_dict: dict | None = None
-        ) -> SolverInput:
-
-    from collections import defaultdict
-    from dataclasses import fields
-    from enum import Enum
-
-    # Add these imports if they aren't already imported in this module:
-    from ut_water_apportionment.models import (
-        LossDefinition,
-        LossInterval,
-        LossCurvePoint,
-        ResolvedLossRelation,
-    )
-
-    from ut_water_apportionment import NaturalFlowMode
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def construct(cls, **kwargs):
-        """
-        Construct a dataclass using only fields supported by the current
-        version of that class.
-
-        This makes this loader tolerant of fields that have been added or
-        removed between solver versions.
-        """
-        supported = {f.name for f in fields(cls)}
-        return cls(**{
-            key: value
-            for key, value in kwargs.items()
-            if key in supported
-        })
-
-
-    def parse_enum(enum_type, value):
-        """Accept enum instances, enum names, or enum values."""
-        if value is None:
-            return None
-
-        if isinstance(value, enum_type):
-            return value
-
-        text = str(value)
-
-        # Also tolerate strings such as "ZoneTypes.STREAM".
-        prefix = enum_type.__name__ + "."
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-
-        try:
-            return enum_type[text]
-        except KeyError:
-            pass
-
-        for member in enum_type:
-            if str(member.value).lower() == text.lower():
-                return member
-
-        raise ValueError(
-            f"Unknown {enum_type.__name__} value {value!r}"
-        )
-
-
-    def parse_flow_measurement(
-            value,
-            default_adjustment_factor: float = 1.0
-            ) -> FlowMeasurement | None:
-
-        if value is None:
-            return None
-
-        if isinstance(value, FlowMeasurement):
-            return value
-
-        if isinstance(value, str):
-            return FlowMeasurement(
-                measurement_id=value,
-                adjustment_factor=default_adjustment_factor,
-            )
-
-        measurement_id = (
-            value.get('measurement_id')
-            or value.get('node_id')
-        )
-
-        if measurement_id is None:
-            return None
-
-        return FlowMeasurement(
-            measurement_id=str(measurement_id),
-            adjustment_factor=float(
-                value.get(
-                    'adjustment_factor',
-                    default_adjustment_factor
-                )
-            ),
-        )
-
-
-    def parse_loss(value) -> LossDefinition:
-        """
-        Parse the JSON/asdict representation of LossDefinition.
-
-        Supports:
-          - None
-          - numeric constant fraction
-          - {"fraction": ...}
-          - {"points": [...]}
-          - serialized {"segments": [...]}
-          - serialized time-varying {"intervals": [...], "default": ...}
-        """
-        if value is None:
-            return LossDefinition()
-
-        if isinstance(value, LossDefinition):
-            return value
-
-        if isinstance(value, (int, float)):
-            return LossDefinition.linear(float(value))
-
-        if not isinstance(value, dict):
-            raise TypeError(
-                f"Cannot parse loss definition from {value!r}"
-            )
-
-        if 'fraction' in value:
-            return LossDefinition.linear(float(value['fraction']))
-
-        if 'points' in value:
-            return LossDefinition.piecewise_linear([
-                LossCurvePoint(
-                    inflow=float(point['inflow']),
-                    loss=float(point['loss']),
-                )
-                for point in value['points']
-            ])
-
-        # This is what dataclasses.asdict(LossDefinition(...)) produces.
-        if value.get('segments'):
-            return LossDefinition(
-                segments=tuple(
-                    ResolvedLossRelation(
-                        segment_index=int(
-                            segment.get('segment_index', index)
-                        ),
-                        min_driver_flow=float(
-                            segment.get('min_driver_flow', 0)
-                        ),
-                        max_driver_flow=(
-                            None
-                            if segment.get('max_driver_flow') is None
-                            else float(segment['max_driver_flow'])
-                        ),
-                        loss_slope=float(
-                            segment.get('loss_slope', 0)
-                        ),
-                        loss_intercept=float(
-                            segment.get('loss_intercept', 0)
-                        ),
-                    )
-                    for index, segment
-                    in enumerate(value['segments'])
-                )
-            )
-
-        if value.get('intervals'):
-            intervals = tuple(
-                LossInterval(
-                    beg_date=str(interval['beg_date']),
-                    end_date=str(interval['end_date']),
-                    loss=parse_loss(interval['loss']),
-                )
-                for interval in value['intervals']
-            )
-
-            default = value.get('default')
-
-            return LossDefinition(
-                intervals=intervals,
-                default=(
-                    None
-                    if default is None
-                    else parse_loss(default)
-                ),
-            )
-
-        return LossDefinition()
-
-
-    def parse_limit(limit_data):
-        if limit_data is None:
-            return None
-
-        if isinstance(limit_data, (int, float, AccountingLimit)):
-            return limit_data
-
-        if 'intervals' not in limit_data:
-            return limit_data
-
-        return AccountingLimit(
-            intervals=[
-                AccountingLimitInterval(
-                    beg_date=str(i['beg_date']),
-                    end_date=str(i['end_date']),
-                    value=float(i['value']),
-                )
-                for i in limit_data['intervals']
-            ]
-        )
-
-
-    # ------------------------------------------------------------------
-    # 1. Expected-value lookup
-    # ------------------------------------------------------------------
-
-    expected_lookup = {}
-
-    if results_dict and 'apportionments' in results_dict:
-        temp_lookup = defaultdict(list)
-
-        for alloc in results_dict['apportionments']:
-            flow_id = str(alloc['interzone_flow_id'])
-            txn_id = str(alloc['txn_id']).replace('TRXN_', '')
-            date_str = alloc['date']
-            value = alloc['value']
-
-            temp_lookup[(txn_id, flow_id)].append(
-                (date_str, value)
-            )
-
-        for key, date_val_pairs in temp_lookup.items():
-            expected_lookup[key] = [
-                value
-                for _, value in sorted(
-                    date_val_pairs,
-                    key=lambda x: x[0],
-                )
-            ]
-
-
-    # ------------------------------------------------------------------
-    # 2. Zones
-    # ------------------------------------------------------------------
-
-    zones = []
-
-    for z in data['accounting_graph']['zones']:
-
-        storage_ids = [
-            str(value)
-            for value in z.get('storage_meas_ids', [])
-        ]
-
-        # Legacy format.
-        if not storage_ids and 'storage_contents' in z:
-            storage_ids = [
-                str(item['measurement_id'])
-                for item in z['storage_contents']
-                if item.get('measurement_id') is not None
-            ]
-
-        zones.append(
-            construct(
-                Zone,
-                id=str(z['id']),
-                type=parse_enum(ZoneTypes, z['type']),
-                storage_meas_ids=storage_ids,
-
-                # Preserves this field if the current Zone supports it.
-                accounts=z.get('accounts', []),
-            )
-        )
-
-
-    # ------------------------------------------------------------------
-    # 3. Interzone flows
-    # ------------------------------------------------------------------
-
-    flows = []
-
-    for f in data['accounting_graph']['interzone_flows']:
-
-        # --------------------------------------------------------------
-        # Current format
-        # --------------------------------------------------------------
-
-        if 'flow_type' in f:
-            flow_type = parse_enum(
-                FlowComponentsTypes,
-                f['flow_type'],
-            )
-        else:
-            flow_type = None
-
-        if 'flow_measurements' in f:
-            flow_measurements = [
-                measurement
-                for raw in f.get('flow_measurements', [])
-                if (
-                    measurement := parse_flow_measurement(raw)
-                ) is not None
-            ]
-
-        # --------------------------------------------------------------
-        # Legacy format
-        # --------------------------------------------------------------
-        else:
-            flow_measurements = []
-
-            positive_components = f.get(
-                'pos_flow_components',
-                [],
-            )
-            negative_components = f.get(
-                'neg_flow_components',
-                [],
-            )
-
-            if 'uhd_mapping' in f:
-                mapping = f['uhd_mapping']
-                positive_components = mapping.get(
-                    'positive_flows',
-                    [],
-                )
-                negative_components = mapping.get(
-                    'negative_flows',
-                    [],
-                )
-
-            calculated_type = None
-
-            for component in positive_components:
-
-                calculation = (
-                    component.get('flow_calculation')
-                    or {}
-                )
-
-                raw_type = (
-                    component.get('flow_type')
-                    or calculation.get('calculation_type')
-                )
-
-                if raw_type is not None:
-                    text = str(raw_type)
-
-                    if text in {
-                        'FB_DEST',
-                        'FLOW_BALANCE_OF_DESTINATION_ZONE',
-                        'DESTINATION ZONE',
-                    }:
-                        calculated_type = (
-                            FlowComponentsTypes
-                            .FLOW_BALANCE_OF_DESTINATION_ZONE
-                        )
-
-                    elif text in {
-                        'FB_SOURCE',
-                        'FLOW_BALANCE_OF_SOURCE_ZONE',
-                        'SOURCE ZONE',
-                    }:
-                        calculated_type = (
-                            FlowComponentsTypes
-                            .FLOW_BALANCE_OF_SOURCE_ZONE
-                        )
-
-                measurement = parse_flow_measurement(
-                    component,
-                    default_adjustment_factor=1.0,
-                )
-
-                if measurement is not None:
-                    flow_measurements.append(measurement)
-
-            # Negative input measurements represent reverse-direction
-            # observations.
-            for component in negative_components:
-
-                measurement = parse_flow_measurement(
-                    component,
-                    default_adjustment_factor=-1.0,
-                )
-
-                if measurement is not None:
-                    measurement.adjustment_factor = -abs(
-                        measurement.adjustment_factor
-                    )
-                    flow_measurements.append(measurement)
-
-            if flow_type is None:
-                if calculated_type is not None:
-                    flow_type = calculated_type
-                elif flow_measurements:
-                    flow_type = FlowComponentsTypes.OBSERVATION
-                else:
-                    flow_type = FlowComponentsTypes.EMPTY
-
-        # If neither current nor legacy data supplied a type.
-        if flow_type is None:
-            flow_type = (
-                FlowComponentsTypes.OBSERVATION
-                if flow_measurements
-                else FlowComponentsTypes.EMPTY
-            )
-
-        natural_flow_mode = f.get('natural_flow_mode')
-
-        nf_measurements = [
-            measurement
-            for raw in f.get('nf_measurements', [])
-            if (
-                measurement := parse_flow_measurement(raw)
-            ) is not None
-        ]
-
-        flows.append(
-            construct(
-                InterzoneFlow,
-                id=str(f['id']),
-                from_zone=str(f['from_zone']),
-                to_zone=str(f['to_zone']),
-                bidirectional=bool(
-                    f.get('bidirectional', False)
-                ),
-
-                # Important fields that the old parser dropped:
-                flow_type=flow_type,
-                flow_measurements=flow_measurements,
-
-                residual_for_gains=bool(
-                    f.get('residual_for_gains', False)
-                ),
-                residual_for_losses=bool(
-                    f.get('residual_for_losses', False)
-                ),
-
-                lag_from_zone=float(
-                    f.get('lag_from_zone', 0)
-                ),
-                lag_to_zone=float(
-                    f.get('lag_to_zone', 0)
-                ),
-
-                loss_from_zone=parse_loss(
-                    f.get('loss_from_zone')
-                ),
-                loss_to_zone=parse_loss(
-                    f.get('loss_to_zone')
-                ),
-
-                natural_flow_mode=(
-                    None
-                    if natural_flow_mode in (
-                        None,
-                        '',
-                        'DEFAULT',
-                    )
-                    else parse_enum(
-                        NaturalFlowMode,
-                        natural_flow_mode,
-                    )
-                ),
-
-                nf_measurements=nf_measurements,
-
-                beg_date=str(
-                    f.get('beg_date', '1000-01-01')
-                ),
-                end_date=str(
-                    f.get('end_date', '9999-12-31')
-                ),
-            )
-        )
-
-    graph = AccountingGraph(
-        zones=zones,
-        interzone_flows=flows,
-    )
-
-
-    # ------------------------------------------------------------------
-    # 4. Transactions
-    # ------------------------------------------------------------------
-
-    def parse_trxn(t):
-
-        raw_id = str(
-            t.get('id')
-            or t.get('path_id')
-        )
-
-        t_id = (
-            raw_id
-            if raw_id.startswith('TRXN_')
-            else f'TRXN_{raw_id}'
-        )
-
-        priority = t.get('priority_order')
-
-        if priority is None:
-            priority = t.get('priority', -1)
-
-        # --------------------------------------------------------------
-        # Transaction group
-        # --------------------------------------------------------------
-
-        if 'children_trxns' in t:
-
-            return construct(
-                TrxnGroup,
-                id=t_id,
-                children_trxns=[
-                    parse_trxn(child)
-                    for child in t['children_trxns']
-                ],
-                wrnum=t.get('wrnum'),
-                priority=priority,
-                upper_limit=parse_limit(
-                    t.get('upper_limit')
-                ),
-                lower_limit=t.get('lower_limit', 0),
-                cumulative_limit=t.get('cumulative_limit'),
-                beg_date=t.get('beg_date'),
-                end_date=t.get('end_date'),
-            )
-
-        # --------------------------------------------------------------
-        # Ordinary transaction
-        # --------------------------------------------------------------
-
-        path = []
-
-        for p in t.get('path', []):
-
-            flow_id = str(
-                p.get('flow_id')
-                or p.get('flow_name')
-            )
-
-            if t.get('path_id') is not None:
-                lookup_id = str(t['path_id'])
-            else:
-                lookup_id = raw_id.replace(
-                    'TRXN_',
-                    '',
-                )
-
-            # results_dict takes precedence when supplied.
-            expected = expected_lookup.get(
-                (lookup_id, flow_id),
-                p.get('expected_values'),
-            )
-
-            path.append(
-                construct(
-                    TrxnPathItem,
-                    flow_id=flow_id,
-                    factor=float(
-                        p.get('factor', 1.0)
-                    ),
-                    expected_values=expected,
-
-                    # Previously omitted:
-                    loss_before=float(
-                        p.get('loss_before', 0)
-                    ),
-                    loss_after=float(
-                        p.get('loss_after', 0)
-                    ),
-                    remaining_factor=float(
-                        p.get('remaining_factor', 1)
-                    ),
-                )
-            )
-
-        return construct(
-            PathTrxn,
-            id=t_id,
-            path=path,
-            upper_limit=parse_limit(
-                t.get('upper_limit')
-            ),
-            priority=priority,
-            lower_limit=t.get('lower_limit', 0),
-            cumulative_limit=t.get('cumulative_limit'),
-            from_account=t.get('from_account'),
-            to_account=t.get('to_account'),
-            beg_date=t.get('beg_date'),
-            end_date=t.get('end_date'),
-            is_slack=bool(
-                t.get('is_slack', False)
-            ),
-            limit_by_remaining_account_balance=bool(
-                t.get(
-                    'limit_by_remaining_account_balance',
-                    False,
-                )
-            ),
-        )
-
-
-    txns = [
-        parse_trxn(t)
-        for t in data.get(
-            'transactions',
-            data.get('txns', []),
-        )
-    ]
-
-
-    # ------------------------------------------------------------------
-    # 5. Measurements
-    # ------------------------------------------------------------------
-
-    raw_measurements = data['measurements']
-
-    if isinstance(raw_measurements, MeasurementCollection):
-        measurements = raw_measurements
-
-    elif 'series' in raw_measurements:
-        measurements = MeasurementCollection(
-            beg_date=str(raw_measurements['beg_date']),
-            end_date=str(raw_measurements['end_date']),
-            series=[
-                MeasurementSeries(
-                    id=str(series['id']),
-                    values=list(series['values']),
-                )
-                for series in raw_measurements['series']
-            ],
-        )
-
-    # Older dictionary format.
-    else:
-        measurement_beg_date = data.get(
-            'measurement_beg_date',
-            data['beg_date'],
-        )
-        measurement_end_date = data.get(
-            'measurement_end_date',
-            data['end_date'],
-        )
-
-        measurements = MeasurementCollection(
-            beg_date=str(measurement_beg_date),
-            end_date=str(measurement_end_date),
-            series=[
-                MeasurementSeries(
-                    id=str(measurement_id),
-                    values=list(values),
-                )
-                for measurement_id, values
-                in raw_measurements.items()
-            ],
-        )
-
-
-    # ------------------------------------------------------------------
-    # 6. SolverInput
-    # ------------------------------------------------------------------
-
-    return construct(
-        SolverInput,
-        accounting_graph=graph,
-        txns=txns,
-        measurements=measurements,
-        beg_date=str(data['beg_date']),
-        end_date=str(data['end_date']),
-
-        # Included for compatibility with older SolverInput versions.
-        measurement_beg_date=measurements.beg_date,
-        measurement_end_date=measurements.end_date,
-
-        # This was also omitted by the old parser.
-        external_natural_flows={
-            str(flow_id): {
-                str(date): float(value)
-                for date, value in values.items()
-            }
-            for flow_id, values
-            in data.get(
-                'external_natural_flows',
-                {},
-            ).items()
-        },
-    )
-
-
-class HelperUtilitiesTests(unittest.TestCase):
-
-    def test_loop_through_date_range(self):
-        """Test that the function that helps loop through days works as
-        expected."""
-        from ut_water_apportionment.runtime import _loop_through_date_range
-
-        results = [d for d in _loop_through_date_range('2026-01-01',
-                                                      '2026-01-05')]
-        self.assertEqual(len(results), 5)
-        self.assertEqual(results[0], '2026-01-01')
-        self.assertEqual(results[-1], '2026-01-05')
-
-
-
-
-
 class A_SingleReachProblems(unittest.TestCase):
 
     def test_simple_apportionments(self):
@@ -3249,6 +2539,75 @@ class L_CompileOptions(unittest.TestCase):
 
         solve(input, options=options, check_expected_values=True)
 
+
+    def test_max_daily_apportionment_preserves_unbounded_phase1_priority(self):
+        """Setting max_daily_apportionment must not demote unbounded rights out of Phase 1.
+
+        UNBOUNDED (upper_limit=None) and FINITE (upper_limit=10) share priority 1
+        on a 9 cfs diversion. Because unbounded reference_cfs values belong to
+        Phase 1 and precede finite reference_cfs values in Phase 2, UNBOUNDED
+        should take all 9 cfs and leave 0 cfs for FINITE.
+
+        Adding a non-binding max_daily_apportionment=20 ceiling should not alter
+        their relative priority; currently it overwrites UNBOUNDED's reference_cfs
+        from inf to 20, dropping both into Phase 2 at a 20:10 ratio (6 cfs and 3 cfs).
+        """
+        input = SolverInput(
+            beg_date='2000-01-01',
+            end_date='2000-01-01',
+            accounting_graph=AccountingGraph(
+                zones=[
+                    Zone(id="A", type=ZoneTypes.STREAM),
+                    Zone(id="B", type=ZoneTypes.USE),
+                    Zone(id="SYS", type=ZoneTypes.SYSTEM_GAIN_LOSS),
+                ],
+                interzone_flows=[
+                    InterzoneFlow(
+                        id="gains",
+                        from_zone="SYS",
+                        to_zone="A",
+                        flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE,
+                        bidirectional=True,
+                    ),
+                    InterzoneFlow(
+                        id="A>B",
+                        from_zone="A",
+                        to_zone="B",
+                        flow_measurements=[FlowMeasurement('x')],
+                    ),
+                ],
+            ),
+            measurements=MeasurementCollection(
+                beg_date='2000-01-01',
+                end_date='2000-01-01',
+                series=[MeasurementSeries(id="x", values=[9])],
+            ),
+            txns=[
+                PathTrxn(
+                    id='UNBOUNDED',
+                    priority=1,
+                    upper_limit=None,
+                    path=[TrxnPathItem('A>B', expected_values=[9])],
+                ),
+                PathTrxn(
+                    id='FINITE',
+                    priority=1,
+                    upper_limit=10,
+                    path=[TrxnPathItem('A>B', expected_values=[0])],
+                ),
+            ],
+        )
+
+        # Baseline: passes when max_daily_apportionment is None (reference_cfs = inf).
+        solve(input, options=CompileOptions(), check_expected_values=True)
+
+        # Fails when max_daily_apportionment=20 overwrites reference_cfs with 20.0,
+        # computing UNBOUNDED=6.0 and FINITE=3.0 instead of 9.0 and 0.0.
+        solve(
+            input,
+            options=CompileOptions(max_daily_apportionment=20),
+            check_expected_values=True,
+        )
 
 
 class TestGroupUnwind(unittest.TestCase):

@@ -34,6 +34,8 @@ class CounterflowCompletion:
     operation: CompiledKernel
     gate_slots: tuple[tuple[Slot, Slot], ...] = ()
     normalize_flows: tuple[str, ...] = ()
+    # If these endpoints are all balanced at entry, solve the class jointly.
+    joint_gate_slots: tuple[tuple[Slot, Slot], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,65 +70,89 @@ def build_priority_block_operations(checked, slots, options):
 
     schedule = checked.schedule
     scheduled = ((txn, schedule.priority_paths[txn.id]) for txn in schedule.all_trxns)
+    joint_groups = set()
     for block in _priority_blocks(scheduled):
-        model = build_block_lp(checked, block, slots)
-        primary = compile_block(model, options)
-        counterflow = None
+        included, unfinished = _block_scope(block, checked, slots)
+        targets = block.trxns
+        parent_award = (
+            len(targets) == 1
+            and isinstance(targets[0], TrxnGroup)
+            and all(isinstance(child, PathTrxn) for child in targets[0].children_trxns)
+            and len({child.priority for child in targets[0].children_trxns}) == 1
+        )
+        # Restrict new group reservations to children that are realized together.
+        # Separate child classes could need counterflow already used by a sibling.
+        child_award = bool(joint_groups.intersection(unfinished))
+        tied_paths = len(targets) > 1 and not unfinished and all(
+            isinstance(target, PathTrxn) for target in targets
+        )
+        endpoints = ()
+        if parent_award or child_award or tied_paths:
+            endpoints = tuple(_counterflow_endpoints(sorted(included), checked, slots))
+        joint = any(
+            txn.id in slots.transactions
+            and schedule.priority_paths[txn.id] >= block.priority_path
+            and (leg.factor > 0) != (endpoint.factor > 0)
+            for endpoint, _ in endpoints
+            for txn, leg in schedule.lookup_flow_trxns[endpoint.flow_id]
+        )
+        if joint and parent_award:
+            joint_groups.add(targets[0].id)
 
-        # Only an exhausted bidirectional storage endpoint needs a second solve.
-        gates, normalize = _counterflow_runtime_metadata(block, checked, slots)
-        if gates:
-            counterflow_model = build_block_lp(checked, block, slots, counterflow=True)
+        primary = compile_block(build_block_lp(checked, block, slots), options)
+        direct_endpoints = _counterflow_endpoints((txn.id for txn in block.trxns), checked, slots)
+        gates = _counterflow_gates(direct_endpoints, slots)
+        counterflow = None
+        if gates or joint:
+            counterflow_model = build_block_lp(
+                checked, block, slots, counterflow=True, include_group_endpoints=joint,
+            )
             counterflow = CounterflowCompletion(
                 operation=compile_block(counterflow_model, options),
                 gate_slots=gates,
-                normalize_flows=normalize,
+                normalize_flows=_counterflow_normalize_flows(block, checked),
+                joint_gate_slots=_counterflow_gates(endpoints, slots) if joint else (),
             )
-
         operations.append(CompiledOperation(primary, counterflow))
 
     return tuple(operations)
 
 
-def _counterflow_runtime_metadata(
-    block: PriorityBlock, checked, layout: RuntimeSlots,
-) -> tuple[tuple[tuple[Slot, Slot], ...], tuple[str, ...]]:
-    """Return zero-net gate pairs and bidirectional flows to renormalize."""
+def _counterflow_endpoints(names, checked, layout):
+    """Yield bidirectional endpoints, marked as deliveries into storage or use."""
     natural_types = {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
-    gates: list[tuple[Slot, Slot]] = []
-    normalize: list[str] = []
-
-    def add_gate(item):
-        pair = (
-            layout.measurement_forward_remaining[item.flow_id],
-            layout.measurement_reverse_remaining[item.flow_id],
-        )
-        if pair not in gates:
-            gates.append(pair)
-
-    for target in block.trxns:
-        if not isinstance(target, PathTrxn):
+    for name in names:
+        txn = layout.transactions[name]
+        if not isinstance(txn, PathTrxn):
             continue
-        path = checked.schedule.ordered_paths[target.id]
+        path = checked.schedule.ordered_paths[name]
         if not path:
             continue
-        for item in path:
-            flow = checked.graph.get_flow_by_id(item.flow_id)
-            if flow.bidirectional and item.flow_id not in normalize:
-                normalize.append(item.flow_id)
+        for leg, zone, inflow in (
+            (path[-1], checked.schedule.get_to_zone(txn), True),
+            (path[0], checked.schedule.get_from_zone(txn), False),
+        ):
+            if zone is not None and zone.type not in natural_types:
+                if checked.graph.get_flow_by_id(leg.flow_id).bidirectional:
+                    yield leg, inflow
 
-        from_zone = checked.schedule.get_from_zone(target)
-        to_zone = checked.schedule.get_to_zone(target)
-        if to_zone is not None and to_zone.type not in natural_types:
-            item = path[-1]
-            if checked.graph.get_flow_by_id(item.flow_id).bidirectional:
-                add_gate(item)
-        if from_zone is not None and from_zone.type not in natural_types:
-            item = path[0]
-            if checked.graph.get_flow_by_id(item.flow_id).bidirectional:
-                add_gate(item)
 
-    return tuple(gates), tuple(normalize)
+def _counterflow_gates(endpoints, layout) -> tuple[tuple[Slot, Slot], ...]:
+    return tuple(dict.fromkeys(
+        (layout.measurement_forward_remaining[leg.flow_id],
+         layout.measurement_reverse_remaining[leg.flow_id])
+        for leg, _ in endpoints
+    ))
+
+
+def _counterflow_normalize_flows(block, checked) -> tuple[str, ...]:
+    # Only targets write state. Witness paths are provisional.
+    return tuple(dict.fromkeys(
+        leg.flow_id
+        for txn in block.trxns if isinstance(txn, PathTrxn)
+        for leg in checked.schedule.ordered_paths[txn.id]
+        if checked.graph.get_flow_by_id(leg.flow_id).bidirectional
+    ))
 
 
 
@@ -207,12 +233,45 @@ def _priority_blocks(transactions):
     return [classes[key] for key in sorted(classes)]
 
 
+def _block_scope(block, checked, layout):
+    """Find group paths required to demonstrate a feasible allocation."""
+    target_ids = [txn.id for txn in block.trxns]
+    class_path = block.priority_path or (block.priority_order,)
+    included = set(target_ids)
+
+    # A group target is limited to what its descendants could consume under
+    # the conditions that exist at the parent's priority.  Descendants are
+    # feasibility witnesses here. Their own classes choose the child routes.
+    for name in target_ids:
+        transaction = layout.transactions[name]
+        if isinstance(transaction, TrxnGroup):
+            included.update(layout.descendants(name))
+
+    # Preserve every unfinished peer award while choosing child routes. Later
+    # children can demonstrate a feasible completion without committing it.
+    unfinished = {}
+    for group_id in layout.groups:
+        parent_path = checked.schedule.priority_paths[group_id]
+        if parent_path != class_path[:len(parent_path)] or len(parent_path) == len(class_path):
+            continue
+        group = layout.transactions[group_id]
+        children = [child.id for child in group.children_trxns
+                    if checked.schedule.priority_paths[child.id] >= class_path]
+        if children:
+            unfinished[group_id] = children
+            for child_id in children:
+                included.update(layout.descendants(child_id))
+
+    return included, unfinished
+
+
 def build_block_lp(
         checked,
         block: PriorityBlock,
         layout: RuntimeSlots,
         *,
         counterflow: bool = False,
+        include_group_endpoints: bool = False,
     ) -> BlockLP:
     """Build the incremental LP used to allocate one priority block.
 
@@ -262,30 +321,7 @@ def build_block_lp(
         if checked.schedule.priority_paths[transaction.id] != class_path:
             raise ValueError(f"Priority mismatch for {transaction.id!r}")
 
-    included = set(targets)
-
-    # A group target is limited to what its descendants could consume under
-    # the conditions that exist at the parent's priority.  Descendants are
-    # feasibility witnesses here. Their own classes choose the child routes.
-    for name in target_ids:
-        transaction = layout.transactions[name]
-        if isinstance(transaction, TrxnGroup):
-            included.update(layout.descendants(name))
-
-    # Preserve every unfinished peer award while choosing child routes. Later
-    # children can demonstrate a feasible completion without committing it.
-    unfinished = {}
-    for group_id in layout.groups:
-        parent_path = checked.schedule.priority_paths[group_id]
-        if parent_path != class_path[:len(parent_path)] or len(parent_path) == len(class_path):
-            continue
-        group = layout.transactions[group_id]
-        children = [child.id for child in group.children_trxns
-                    if checked.schedule.priority_paths[child.id] >= class_path]
-        if children:
-            unfinished[group_id] = children
-            for child_id in children:
-                included.update(layout.descendants(child_id))
+    included, unfinished = _block_scope(block, checked, layout)
 
     # Counterflow completion: identify the reservoir-edge net-flow rows that
     # need to be active. Both storage fills and releases may use real future
@@ -302,36 +338,10 @@ def build_block_lp(
     counterflow_group_credits: dict[str, dict[Slot, Slot]] = {}
 
     if counterflow:
-        for name in target_ids:
-            transaction = layout.transactions[name]
-            if not isinstance(transaction, PathTrxn):
-                continue
-
-            from_zone = checked.schedule.get_from_zone(transaction)
-            to_zone = checked.schedule.get_to_zone(transaction)
-            path = checked.schedule.ordered_paths[name]
-            if not path:
-                continue
-
-            if to_zone is not None and to_zone.type not in {
-                ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS
-            }:
-                item = path[-1]
-                flow = checked.graph.get_flow_by_id(item.flow_id)
-                if flow.bidirectional:
-                    locked_flow_directions.setdefault(item.flow_id, set()).add(
-                        1 if item.factor > 0 else -1
-                    )
-
-            if from_zone is not None and from_zone.type not in {
-                ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS
-            }:
-                item = path[0]
-                flow = checked.graph.get_flow_by_id(item.flow_id)
-                if flow.bidirectional:
-                    storage_outflow_directions.setdefault(item.flow_id, set()).add(
-                        1 if item.factor > 0 else -1
-                    )
+        endpoint_names = sorted(included) if include_group_endpoints else target_ids
+        for leg, inflow in _counterflow_endpoints(endpoint_names, checked, layout):
+            directions = locked_flow_directions if inflow else storage_outflow_directions
+            directions.setdefault(leg.flow_id, set()).add(1 if leg.factor > 0 else -1)
 
         # A witness can originate in or deliver to another storage zone. Follow
         # both endpoint dependencies until every required edge has been visited.

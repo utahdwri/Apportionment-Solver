@@ -519,7 +519,7 @@ def _build_checked_schedule(
 
     next_default = DEFAULT_TRXN_PRIORITY
 
-    def assign_priority(node: PathTrxn | TrxnGroup) -> PathTrxn | TrxnGroup:
+    def assign_priority(node: PathTrxn | TrxnGroup) -> None:
         nonlocal next_default
         if not (isinstance(node, PathTrxn) and node.is_slack):
             if node.priority == DEFAULT_TRXN_PRIORITY:
@@ -1066,10 +1066,9 @@ def build_nf_operations(
 def _early_spill_claimants(
     flow: InterzoneFlow, checked: CheckedInput, layout: RuntimeSlots,
 ) -> tuple[str, ...] | None:
-    """Identify measured releases that can be settled during the first sweep."""
+    """Identify releases that can be settled during the first sweep."""
     if (
-        flow.flow_type != FlowComponentsTypes.OBSERVATION
-        or flow.natural_flow_mode != NaturalFlowMode.ZERO
+        flow.natural_flow_mode != NaturalFlowMode.ZERO
         or flow.id in checked.external_natural_flows
     ):
         return None
@@ -1078,6 +1077,10 @@ def _early_spill_claimants(
     claimants = tuple(
         txn.id for txn, _ in schedule.lookup_flow_trxns[flow.id] if not txn.is_slack
     )
+    # Zone balances are bound before allocation. With no claimant, their
+    # residual release is just as final as an unclaimed observation.
+    if claimants and flow.flow_type != FlowComponentsTypes.OBSERVATION:
+        return None
     for name in claimants:
         path = schedule.ordered_paths[name]
         # A standalone delivery out of storage, on forward one-way legs,

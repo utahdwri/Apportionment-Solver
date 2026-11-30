@@ -1,14 +1,12 @@
 """
-
-Case                     Days   Compile ms     Solve ms  LP solves
-uinta                      31      531.841      431.900          0
-duchesne                   31     3220.953     1131.511         60
-green_2025                365     2666.926    16531.942       1460
-provo_2025                365    49564.981    52814.996       1209
-price_2023                365     2421.193    28508.269          0
-fremont_2023              365        2.479        1.321          0
-cottonwood_2023           365    38898.924   187713.467      18967
-
+Case                     Days  Compile sec    Solve sec  LP solves
+uinta                      31        0.593        4.233        484
+duchesne                   31        1.522        9.996       2487
+green_2025                365        1.410       10.697       2392
+provo_2025                365       13.196       60.853       8219
+price_2023                365        1.152       40.654       6759
+fremont_2023              365        0.003        0.001          0
+cottonwood_2023           365       13.222       81.730      21140
 """
 from argparse import ArgumentParser
 from datetime import date
@@ -115,7 +113,7 @@ def main():
 
     ]
     options = CompileOptions(compile_to_formulas=not args.lp)
-    print(f"{'Case':<24} {'Days':>4} {'Compile ms':>12} {'Solve ms':>12} {'LP solves':>10}")
+    print(f"{'Case':<24} {'Days':>4} {'Compile sec':>12} {'Solve sec':>12} {'LP solves':>10}")
     for name, problem, expected in cases:
         plan = compile(problem, options)
         output = plan.solve()
@@ -129,10 +127,10 @@ def main():
         solve_times = Timer(plan.solve).repeat(
             repeat=args.repeats, number=args.solve_iterations,
         )
-        compile_ms = 1000 * median(compile_times) / args.compile_iterations
-        solve_ms = 1000 * median(solve_times) / args.solve_iterations
+        compile_s =  median(compile_times) / args.compile_iterations
+        solve_s =  median(solve_times) / args.solve_iterations
         lp_solves = (output.compilation_report or {}).get("execution_lp_solves", "?")
-        print(f"{name:<24} {n_days:>4} {compile_ms:>12.3f} {solve_ms:>12.3f} {lp_solves:>10}")
+        print(f"{name:<24} {n_days:>4} {compile_s:>12.3f} {solve_s:>12.3f} {lp_solves:>10}")
 
 
 if __name__ == "__main__":

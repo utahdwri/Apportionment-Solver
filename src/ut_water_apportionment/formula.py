@@ -28,7 +28,7 @@ guard lets the surrounding kernel use its exact LP fallback.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .lp import BlockLP, Slot
 
@@ -338,7 +338,7 @@ def _sign_class(expr: Expr) -> str:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Row:
     coefficients: dict[str, Expr]
     factor_coefficients: dict[str, Expr]
@@ -435,16 +435,19 @@ def _row_key(row: _Row):
 
 
 def _merge_rows(rows: list[_Row], context: _ProjectionContext) -> list[_Row]:
-    merged: dict[tuple, _Row] = {}
+    grouped: dict[tuple, tuple[_Row, list[Expr]]] = {}
     for raw in rows:
         row = _normalize_row(raw, context)
         key = _row_key(row)
-        existing = merged.get(key)
-        if existing is None:
-            merged[key] = row
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = (row, [row.rhs])
         else:
-            existing.rhs = min_expr(existing.rhs, row.rhs)
-    return list(merged.values())
+            entry[1].append(row.rhs)
+    return [
+        row if len(rhs_terms) == 1 else replace(row, rhs=min_expr(*rhs_terms))
+        for row, rhs_terms in grouped.values()
+    ]
 
 
 def _literal_zero_scalar(scalar) -> bool:

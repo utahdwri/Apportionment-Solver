@@ -2,6 +2,7 @@ import builtins
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 import linecache
+from math import isclose
 from typing import Any, Callable
 
 from .blocks import CompileOptions, build_priority_block_operations
@@ -26,7 +27,7 @@ class CompiledSolver:
     """Stores the generated python code along with a way to execute it."""
 
     python_code: str
-    _executor: Callable[[], dict[str, Any]] = field(
+    _executor: Callable[..., dict[str, Any]] = field(
         init=False, repr=False, compare=False
     )
 
@@ -50,8 +51,9 @@ class CompiledSolver:
     def code(self) -> str:
         return self.python_code
 
-    def solve(self) -> SolverOutput:
-        raw = self._executor()
+    def solve(self, *, check_priority: bool = False) -> SolverOutput:
+        """Run the generated solver, optionally verifying priority as it runs."""
+        raw = self._executor(check_priority=check_priority)
         rows = [
             SolverOutputApportionment(*row)
             for row in raw["apportionments"]
@@ -73,7 +75,6 @@ def compile(
     options: CompileOptions = CompileOptions()
 ) -> CompiledSolver:
     """Validate input, build pure IR stages, and emit standalone Python code."""
-
     checked = check(
         input, max_daily_apportionment=options.max_daily_apportionment
     )
@@ -90,17 +91,18 @@ def solve(
     input: SolverInput,
     options: CompileOptions = CompileOptions(),
     *,
-    check_expected_values: bool = False
+    check_expected_values: bool = False,
+    check_priority: bool = True,
 ) -> SolverOutput:
-    """Compile and return the apportionments for the given input."""
+    """Compile and solve, checking priority by default."""
 
-    compiled_solver = compile(input, options)
-    output = compiled_solver.solve()
+    output = compile(input, options).solve(check_priority=check_priority)
 
     if check_expected_values:
         verify_expected_values(output, input)
 
     return output
+
 
 def _iter_path_trxns(txns: list[PathTrxn | TrxnGroup]):
     """Yield every ``PathTrxn`` in schedule order, including group children."""
@@ -110,6 +112,9 @@ def _iter_path_trxns(txns: list[PathTrxn | TrxnGroup]):
         elif isinstance(txn, PathTrxn):
             yield txn
 
+
+
+# for check_expected_values
 
 def verify_expected_values(
     results: SolverOutput,
