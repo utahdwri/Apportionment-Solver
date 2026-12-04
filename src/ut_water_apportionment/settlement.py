@@ -1,9 +1,9 @@
-"""Daily resource constraints, spill settlement, and priority verification."""
+"""Daily resource constraints and priority verification."""
 
 from .models import ZoneTypes
 
 
-def build_day_rows(checked, slots, spill, indices, groups):
+def build_day_rows(checked, slots, indices, groups):
     """Build day rows as (terms, upper bound, sign applied to the terms)."""
     rows = []
     flows = {}
@@ -43,7 +43,7 @@ def build_day_rows(checked, slots, spill, indices, groups):
         endpoints = {checked.graph.get_zone_by_id(zone).type for zone in (flow.from_zone, flow.to_zone)}
         if flow.bidirectional and forward and reverse and endpoints - natural_types:
             # Opposite storage movements cancel in a net measurement.
-            counterflow.append((slots.measurements[flow_id], forward, reverse))
+            counterflow.append((slots.measurement_available[flow_id], forward, reverse))
             forward = reverse = forward | reverse
         if forward:
             rows.append((forward, slots.measurement_forward_remaining[flow_id], 1))
@@ -57,11 +57,7 @@ def build_day_rows(checked, slots, spill, indices, groups):
         terms[group] = -1.0
         rows.extend(((terms, 0.0, 1), (terms, 0.0, -1)))
 
-    spill_rows = [
-        (spec, flows[spec.flow_id][0] | flows[spec.flow_id][1] if spec.flow_id in flows else {})
-        for spec in spill
-    ]
-    return rows, spill_rows, counterflow
+    return rows, flows, counterflow
 
 
 def _constraint_matrix(rows, width):
@@ -79,136 +75,6 @@ def _constraint_matrix(rows, width):
         bounds.append(bound)
     matrix = csr_matrix((coefficients, (row_indices, columns)), shape=(len(bounds), width))
     return matrix, np.asarray(bounds)
-
-
-def _settle_priorities(rows, caps, refs, priority_classes, discovery):
-    """Compute absolute awards on the fixed daily feasible set.
-
-    Finish each priority class before its children and before the next junior
-    class. Within a class maximize the minimum weighted award, fix the members
-    that cannot grow, and repeat. Each iteration fixes at least one member.
-    The discovery awards can certify a fully satisfied class when feasible.
-    """
-    import numpy as np
-    from scipy.optimize import linprog
-    from scipy.sparse import bmat, coo_matrix, csr_matrix
-
-    n = len(caps)
-    matrix, rhs = _constraint_matrix(rows, n)
-    caps = np.asarray(caps, dtype=float)
-    refs = np.asarray(refs, dtype=float)
-    floor = np.zeros(n)
-    ceiling = caps.copy()
-    positive = matrix.maximum(0)
-    negative = matrix.minimum(0)
-    positive.eliminate_zeros()
-    negative.eliminate_zeros()
-    # Express exhaustion in award units even on rows with small loss factors.
-    least = np.full(len(rhs), np.inf)
-    positive_terms = positive.tocoo()
-    np.minimum.at(least, positive_terms.row, positive_terms.data)
-    row_tolerance = np.where(np.isfinite(least), least * 1e-12, 0.0)
-    offsets = np.asarray(negative.getnnz(axis=0)) > 0
-    witness = np.array(discovery)
-    witness_feasible = (np.all(witness >= 0) and np.all(witness <= caps + 1e-9)
-                        and np.all(matrix @ witness <= rhs + 1e-9))
-    calls = 0
-
-    def fix_exhausted():
-        # A saturated row with no free negative term pins every consumer.
-        # Repeat to propagate fixed parent totals into their children.
-        while True:
-            free = ceiling > floor
-            tight = (rhs - matrix @ floor <= row_tolerance) & (negative @ free == 0)
-            blocked = free & (np.asarray(positive[tight].getnnz(axis=0)) > 0)
-            if not blocked.any():
-                return
-            ceiling[blocked] = floor[blocked]
-
-    def maximize(active, weights):
-        nonlocal witness, witness_feasible, calls
-        # A junior column with only positive coefficients can stay at its floor.
-        needed = offsets.copy()
-        needed[active] = True
-        cols = np.flatnonzero(needed & (ceiling > floor))
-        base = matrix[:, cols]
-        keep = base.getnnz(axis=1) > 0
-        remaining = rhs - matrix @ floor
-        if np.any(remaining[~keep] < -1e-7):
-            raise RuntimeError("Infeasible fixed awards in spill settlement")
-        constraints = base[keep]
-        limits = remaining[keep]
-        positions = np.searchsorted(cols, active)
-        variable_bounds = np.column_stack((np.zeros(len(cols)), ceiling[cols] - floor[cols]))
-        if len(active) == 1:
-            # If no flexible witness shares a target row, each positive row
-            # gives a scalar upper bound. Other rows can be settled separately.
-            column = constraints[:, positions[0]].tocoo()
-            if ((column.data > 0).all()
-                    and (constraints[column.row].getnnz(axis=1) == 1).all()):
-                increment = min(variable_bounds[positions[0], 1],
-                                (limits[column.row] / column.data).min(initial=np.inf))
-                if np.isfinite(increment):
-                    witness_feasible = False
-                    return floor[active] + max(0.0, increment), active
-            objective = np.zeros(len(cols))
-            objective[positions[0]] = -1
-        else:
-            # x[i] >= weight[i] * level. A positive dual weight on one
-            # of these rows proves that member is pinned at the optimal level.
-            demand = coo_matrix((-np.ones(len(active)), (np.arange(len(active)), positions)),
-                                shape=(len(active), len(cols)))
-            constraints = bmat([[constraints, None], [demand, csr_matrix(weights[:, None])]], format="csr")
-            limits = np.r_[limits, floor[active]]
-            variable_bounds = np.vstack((variable_bounds, [0, np.inf]))
-            objective = np.r_[np.zeros(len(cols)), -1.0]
-
-        options = {"primal_feasibility_tolerance": 1e-9, "dual_feasibility_tolerance": 1e-9}
-        calls += 1
-        result = linprog(objective, A_ub=constraints, b_ub=limits, bounds=variable_bounds,
-                         method="highs-ds", options=options)
-        if result.status == 2:
-            # Presolve can report infeasibility at a tight tolerance even
-            # when the original rows admit the previous round's solution.
-            calls += 1
-            result = linprog(objective, A_ub=constraints, b_ub=limits, bounds=variable_bounds,
-                             method="highs-ds", options={**options, "presolve": False})
-        if not result.success:
-            raise RuntimeError(f"Could not settle spill by priority: {result.message}")
-        witness_feasible = True
-        witness = floor.copy()
-        witness[cols] += result.x[:len(cols)]
-        if len(active) == 1:
-            return witness[active], active
-        level = result.x[-1]
-        # At least one floor must support the common objective. Pin only
-        # proven blockers, leaving every other member free at the next level.
-        dual = result.ineqlin.marginals[-len(active):]
-        blocked = active[dual < -1e-12]
-        if not len(blocked):
-            raise RuntimeError("No limiting award at the optimal spill sharing level")
-        return weights * level, blocked
-
-    for priority in priority_classes:
-        members = np.asarray(priority, dtype=int)
-        for unbounded in (True, False):
-            active = members[np.isinf(refs[members]) == unbounded]
-            while len(active):
-                fix_exhausted()
-                active = active[ceiling[active] > floor[active]]
-                if not len(active):
-                    break
-                if witness_feasible and np.all(witness[active] == caps[active]):
-                    floor[active] = ceiling[active] = caps[active]
-                    break
-                weights = np.ones(len(active)) if unbounded else refs[active] / max(refs[active])
-                awards, blocked = maximize(active, weights)
-                floor[active] = np.clip(awards, floor[active], ceiling[active])
-                ceiling[blocked] = floor[blocked]
-
-    if np.any(matrix @ floor - rhs > 1e-7):
-        raise RuntimeError("Final spill awards exceed a daily constraint")
-    return floor, calls
 
 
 def _priority_cohorts(ranks, current, refs):
@@ -234,7 +100,9 @@ def _priority_cohorts(ranks, current, refs):
         yield rank, targets
 
 
-def _check_priority_day(day, names, ranks, current, caps, refs, groups, rows, tol):
+def _check_priority_day(
+    day, names, ranks, current, caps, refs, groups, rows, tol, *, phase, deferred, bound_updates=(),
+):
     """Search the day's feasible set for an improvement that respects priority."""
     from math import isfinite
     import numpy as np
@@ -256,20 +124,34 @@ def _check_priority_day(day, names, ranks, current, caps, refs, groups, rows, to
         peer_classes.setdefault((rank, isfinite(refs[i])), []).append(i)
     weights = np.where(np.isfinite(refs) & (refs > 0), refs, 1.0)
     previous_rank = None
+    deferred_paths = []
+    updates = iter(bound_updates)
+    pending = next(updates, None)
     for rank, targets in _priority_cohorts(ranks, current, refs):
+        while pending is not None and pending[0] <= rank:
+            for row, bound in pending[1]:
+                right_hand_side[row] = bound
+            pending = next(updates, None)
         lower_bounds[targets] = current[targets]
-        targets = [i for i in targets if caps[i] > current[i] + tol]
-        if not targets:
-            continue
-
-        if groups and rank != previous_rank:
+        if rank != previous_rank and (groups or deferred):
+            if previous_rank is not None:
+                # A path deferred at its own priority has already missed its
+                # turn in this pass. A provisional child guard can be lifted later.
+                deferred_paths.extend(i for i in deferred.get(previous_rank, ()) if ranks[i] == previous_rank)
             upper_bounds = caps.copy()
             for parent, _ in groups:
                 parent_rank = ranks[parent]
                 if len(parent_rank) < len(rank) and parent_rank == rank[:len(parent_rank)]:
                     upper_bounds[parent] = min(upper_bounds[parent], current[parent])
+            # Counterflow is deferred while a measured release is outstanding.
+            upper_bounds[deferred_paths] = 0.0
+            upper_bounds[deferred.get(rank, [])] = 0.0
             negative_minimum = negative @ upper_bounds
             previous_rank = rank
+
+        targets = [i for i in targets if upper_bounds[i] > current[i] + tol]
+        if not targets:
+            continue
 
         if (lower_bounds > upper_bounds + tol).any():
             continue
@@ -313,7 +195,8 @@ def _check_priority_day(day, names, ranks, current, caps, refs, groups, rows, to
             if result.status == 2:
                 continue
 
-            label = f"Priority violation on {day} for {names[target]!r} (priority {rank})"
+            kind = "Whole-day reallocation opportunity" if phase == "whole-day reallocation" else "Priority violation"
+            label = f"{kind} on {day} for {names[target]!r} (priority {rank}, {phase})"
             if result.status == 3:
                 raise AssertionError(
                     f"{label}. The feasible increase above {current[target]:.9g} is unbounded."

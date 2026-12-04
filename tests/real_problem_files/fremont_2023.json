@@ -1,1 +1,0 @@
-{"format": "ut-water-apportionment-solver-input", "version": 1, "input": {"accounting_graph": {"zones": [], "interzone_flows": []}, "txns": [], "measurements": {"series": [], "beg_date": "2022-12-31", "end_date": "2023-12-31"}, "beg_date": "2023-01-01", "end_date": "2023-12-31", "external_natural_flows": {}}}

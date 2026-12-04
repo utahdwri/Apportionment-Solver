@@ -5,7 +5,9 @@ import linecache
 from math import isclose
 from typing import Any, Callable
 
-from .blocks import CompileOptions, build_priority_block_operations
+from .blocks import (
+    CompileOptions, build_priority_block_operations, spill_replay_transactions,
+)
 from .codegen import generate_code
 from .models import (
     PathTrxn,
@@ -18,7 +20,7 @@ from .state import (
     build_nf_operations,
     build_slots,
     build_spill_operations,
-    check,
+    validated_input,
 )
 
 
@@ -61,6 +63,7 @@ class CompiledSolver:
         report = {
             "execution_days": raw["execution_days"],
             "execution_lp_solves": raw["execution_lp_solves"],
+            "whole_day_reallocation_opportunities": raw["whole_day_reallocation_opportunities"],
         }
         return SolverOutput(
             apportionments=rows,
@@ -75,14 +78,20 @@ def compile(
     options: CompileOptions = CompileOptions()
 ) -> CompiledSolver:
     """Validate input, build pure IR stages, and emit standalone Python code."""
-    checked = check(
+    checked = validated_input(
         input, max_daily_apportionment=options.max_daily_apportionment
     )
     slots = build_slots(checked)
     natural_flow = build_nf_operations(checked, slots)
     blocks = build_priority_block_operations(checked, slots, options)
     spill = build_spill_operations(checked, slots)
-    python_code = generate_code(checked, slots, natural_flow, blocks, spill)
+    replay = ()
+    if spill:
+        eligible = spill_replay_transactions(checked, slots)
+        replay = build_priority_block_operations(
+            checked, slots, options, eligible=eligible, reuse=blocks,
+        )
+    python_code = generate_code(checked, slots, natural_flow, blocks, spill, replay)
 
     return CompiledSolver(python_code)
 
@@ -103,18 +112,6 @@ def solve(
 
     return output
 
-
-def _iter_path_trxns(txns: list[PathTrxn | TrxnGroup]):
-    """Yield every ``PathTrxn`` in schedule order, including group children."""
-    for txn in txns:
-        if isinstance(txn, TrxnGroup):
-            yield from _iter_path_trxns(txn.children_trxns)
-        elif isinstance(txn, PathTrxn):
-            yield txn
-
-
-
-# for check_expected_values
 
 def verify_expected_values(
     results: SolverOutput,
@@ -170,6 +167,15 @@ def verify_expected_values(
 
     if count == 0:
         raise ValueError("No trxn path-items were given an expected_value!")
+
+
+def _iter_path_trxns(txns: list[PathTrxn | TrxnGroup]):
+    """Yield every ``PathTrxn`` in schedule order, including group children."""
+    for txn in txns:
+        if isinstance(txn, TrxnGroup):
+            yield from _iter_path_trxns(txn.children_trxns)
+        elif isinstance(txn, PathTrxn):
+            yield txn
 
 
 def _format_day_diagnostics(

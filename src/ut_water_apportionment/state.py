@@ -36,9 +36,7 @@ class SpillCreditSpec:
     factor: int
     receiving_zone: str
     available: Slot
-    directional_capacity: Slot
-    # None defers this edge to the end of the sweep. An empty tuple means no claims.
-    delivery_claimants: tuple[str, ...] | None = None
+    settled_claimants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -736,12 +734,14 @@ def _balance_order(
 # Public Pipeline Stage Builders
 # ---------------------------------------------------------------------------
 
-def check(
+def validated_input(
     input: SolverInput,
     *,
     max_daily_apportionment: float | None = None,
 ) -> CheckedInput:
-    """Validate the input and take an independent snapshot for compilation."""
+    """Validate the input and return a new data structure that contains additional
+    info and helpers."""
+
     input.validate_period()
     graph = _build_checked_graph(input.accounting_graph)
     schedule = _build_checked_schedule(graph, input.txns)
@@ -778,6 +778,7 @@ def check(
 
 def build_slots(checked: CheckedInput) -> RuntimeSlots:
     """Allocate a deterministic, immutable 1D ``RuntimeSlots`` layout."""
+
     graph, schedule = checked.graph, checked.schedule
     transactions = {
         txn.id: txn
@@ -1030,6 +1031,7 @@ def build_nf_operations(
     checked: CheckedInput, layout: RuntimeSlots
 ) -> NFOperations:
     """Build immutable stream-zone route descriptors and topological stream order."""
+
     routes: dict[str, list[NFRoute]] = {}
     indegree = dict.fromkeys(layout.natural_at_zone, 0)
     for flow in checked.graph.interzone_flows:
@@ -1063,42 +1065,28 @@ def build_nf_operations(
     )
 
 
-def _early_spill_claimants(
-    flow: InterzoneFlow, checked: CheckedInput, layout: RuntimeSlots,
-) -> tuple[str, ...] | None:
-    """Identify releases that can be settled during the first sweep."""
-    if (
-        flow.natural_flow_mode != NaturalFlowMode.ZERO
-        or flow.id in checked.external_natural_flows
-    ):
-        return None
-
+def _settled_storage_claimants(flow, checked, layout):
+    """Identify storage deliveries with capacity that can only decrease."""
+    if (flow.bidirectional or flow.flow_type != FlowComponentsTypes.OBSERVATION
+            or flow.natural_flow_mode != NaturalFlowMode.ZERO
+            or flow.id in checked.external_natural_flows):
+        return ()
     schedule = checked.schedule
-    claimants = tuple(
-        txn.id for txn, _ in schedule.lookup_flow_trxns[flow.id] if not txn.is_slack
-    )
-    # Zone balances are bound before allocation. With no claimant, their
-    # residual release is just as final as an unclaimed observation.
-    if claimants and flow.flow_type != FlowComponentsTypes.OBSERVATION:
-        return None
+    claimants = tuple(txn.id for txn, _ in schedule.lookup_flow_trxns[flow.id] if not txn.is_slack)
     for name in claimants:
         path = schedule.ordered_paths[name]
-        # A standalone delivery out of storage, on forward one-way legs,
-        # draws on path and account capacities that can only decrease.
         if name in layout.parents or path[0].flow_id != flow.id:
-            return None
-        if any(
-            leg.factor <= 0 or checked.graph.get_flow_by_id(leg.flow_id).bidirectional
-            for leg in path
-        ):
-            return None
+            return ()
+        if any(leg.factor <= 0 or checked.graph.get_flow_by_id(leg.flow_id).bidirectional
+               for leg in path):
+            return ()
     return claimants
 
 
 def build_spill_operations(
     checked: CheckedInput, layout: RuntimeSlots
 ) -> tuple[SpillCreditSpec, ...]:
-    """Identify spill credit directions and which release claims can settle early."""
+    """Identify the signed release directions that can supply spill."""
     graph = checked.graph
     natural_types = {ZoneTypes.STREAM, ZoneTypes.SYSTEM_GAIN_LOSS}
     credits: list[SpillCreditSpec] = []
@@ -1108,7 +1096,6 @@ def build_spill_operations(
         if source_type not in natural_types and destination_type in natural_types:
             factor = 1
             receiving_zone = flow.to_zone
-            directional = layout.measurement_forward_remaining[flow.id]
         elif (
             flow.bidirectional
             and destination_type not in natural_types
@@ -1116,7 +1103,6 @@ def build_spill_operations(
         ):
             factor = -1
             receiving_zone = flow.from_zone
-            directional = layout.measurement_reverse_remaining[flow.id]
         else:
             continue
         if receiving_zone not in layout.natural_flow:
@@ -1129,8 +1115,10 @@ def build_spill_operations(
                 factor=factor,
                 receiving_zone=receiving_zone,
                 available=layout.measurement_available[flow.id],
-                directional_capacity=directional,
-                delivery_claimants=_early_spill_claimants(flow, checked, layout),
+                settled_claimants=(
+                    _settled_storage_claimants(flow, checked, layout)
+                    if source_type == ZoneTypes.STORAGE else ()
+                ),
             )
         )
     return tuple(credits)

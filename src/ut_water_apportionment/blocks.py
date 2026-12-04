@@ -1,13 +1,14 @@
 from dataclasses import dataclass
 from math import isfinite
 
+from .formula import formula_compile_time_limit
 from .models import PathTrxn, TrxnGroup, ZoneTypes
 from .lp import (
     CompiledKernel, DirectCalculationKernel, LPKernel,
     ProportionalCalculationKernel, ScalarFormulaKernel,
 )
 from .lp import BlockLP, Constraint, Maximize, Proportional, Slot, Variable
-from .state import RuntimeSlots
+from .state import CheckedInput, RuntimeSlots
 
 
 @dataclass
@@ -28,62 +29,133 @@ class CompiledOperation:
 
 @dataclass(frozen=True)
 class CompileOptions:
+    """Control kernel selection and the optional per-block symbolic time limit."""
+
     max_daily_apportionment: float | None = None
     compile_to_formulas: bool = True
     max_rows: int = 5000
     max_formula_variables: int | None = 200
+    formula_compile_timeout_seconds: float | None = 5
+
+    def __post_init__(self) -> None:
+        timeout = self.formula_compile_timeout_seconds
+        if timeout is not None and (not isfinite(timeout) or timeout < 0.0):
+            raise ValueError("formula_compile_timeout_seconds must be finite and nonnegative")
 
 
-def build_priority_block_operations(checked, slots, options):
+def spill_replay_transactions(
+    checked: CheckedInput,
+    layout: RuntimeSlots
+) -> set[str]:
+    """Find non-storage paths and the groups that can award them water."""
+    eligible = set()
+    for name, txn in layout.transactions.items():
+        if isinstance(txn, PathTrxn):
+            source = checked.schedule.get_from_zone(txn)
+            if source is not None and source.type != ZoneTypes.STORAGE:
+                eligible.add(name)
+                while name in layout.parents:
+                    name = layout.parents[name]
+                    eligible.add(name)
+    return eligible
+
+
+def build_priority_block_operations(
+    checked: CheckedInput,
+    slots: RuntimeSlots,
+    options: CompileOptions,
+    *,
+    eligible: set[str] | None = None,         # the collection of transaction ids that can participate
+    reuse: tuple[CompiledOperation, ...] = () # already compiled blocks it can use again.
+) -> tuple[CompiledOperation, ...]:
+    """Convert the schedule of transactions to allocation block operations."""
+
     operations = []
 
     schedule = checked.schedule
-    scheduled = ((txn, schedule.priority_paths[txn.id]) for txn in schedule.all_trxns)
+
+    # All transactions are elibible if none are specified.
+    if eligible is None:
+        eligible = set(slots.transactions.keys())
+
+    # Get the schedule, including only eligible transactions.
+    scheduled = (
+        (txn, schedule.priority_paths[txn.id])
+        for txn in schedule.all_trxns
+        if txn.id in eligible
+    )
+
+    # index previously compiled operations for reuse if the the LP model, flow
+    # normalization, and measured-direction guards all match
+    previous = {tuple(op.kernel.model.updates): op for op in reuse}
+
     joint_groups = set()
+
+    # Loop through each priority in order.
     for block in _priority_blocks(scheduled):
-        included, unfinished = _block_scope(block, checked, slots)
-        targets = block.trxns
+        trxn_ids, unfinished = _block_scope(block, checked, slots, eligible)
+        groups = [target for target in block.trxns if isinstance(target, TrxnGroup)]
+        children = [child for group in groups for child in group.children_trxns
+                    if child.id in eligible]
+
+        # Decide whether to look for joint counterflow.
         parent_award = (
-            len(targets) == 1
-            and isinstance(targets[0], TrxnGroup)
-            and all(isinstance(child, PathTrxn) for child in targets[0].children_trxns)
-            and len({child.priority for child in targets[0].children_trxns}) == 1
+            len(groups) == len(block.trxns)
+            and all(isinstance(child, PathTrxn) for child in children)
+            and len({child.priority for child in children}) == 1
         )
         # Restrict new group reservations to children that are realized together.
         # Separate child classes could need counterflow already used by a sibling.
         child_award = bool(joint_groups.intersection(unfinished))
-        tied_paths = len(targets) > 1 and not unfinished and all(
-            isinstance(target, PathTrxn) for target in targets
+        tied_paths = len(block.trxns) > 1 and not unfinished and all(
+            isinstance(target, PathTrxn) for target in block.trxns
         )
         endpoints = ()
         if parent_award or child_award or tied_paths:
-            endpoints = tuple(_counterflow_endpoints(sorted(included), checked, slots))
+            endpoints = tuple(_counterflow_endpoints(sorted(trxn_ids), checked, slots))
         joint = any(
-            txn.id in slots.transactions
+            txn.id in eligible
             and schedule.priority_paths[txn.id] >= block.priority_path
             and (leg.factor > 0) != (endpoint.factor > 0)
             for endpoint, _ in endpoints
             for txn, leg in schedule.lookup_flow_trxns[endpoint.flow_id]
         )
         if joint and parent_award:
-            joint_groups.add(targets[0].id)
+            joint_groups.update(group.id for group in groups)
 
-        target_ids = tuple(txn.id for txn in targets)
-        endpoint_ids = sorted(included) if joint else target_ids
+        # Set up the measured-direction guards.
+        target_ids = tuple(txn.id for txn in block.trxns)
+        counterflow = joint or any(_counterflow_endpoints(target_ids, checked, slots))
+        # Group feasibility must respect the measured-direction restrictions
+        # the child paths will face when the reservation is realized.
+        guarded_ids = sorted(trxn_ids) if counterflow else ()
         opposing_residuals = tuple(dict.fromkeys(
             (slots.limits[name],
              (slots.measurement_reverse_remaining if leg.factor > 0
               else slots.measurement_forward_remaining)[leg.flow_id])
-            for name in endpoint_ids
+            for name in guarded_ids
             for leg, _ in _counterflow_endpoints((name,), checked, slots)
         ))
-        # Consider signed counterflow before committing any awards in the block.
-        counterflow = joint or bool(opposing_residuals)
-        model = build_block_lp(
-            checked, block, slots, counterflow=counterflow, include_group_endpoints=joint,
+
+        # Build the model and choose whether to reuse it.
+        model = build_block_lp( checked, block, slots,
+            counterflow=counterflow,
+            include_group_endpoints=joint,
+            eligible=eligible,
         )
         normalize_flows = _counterflow_normalize_flows(block, checked) if counterflow else ()
-        operations.append(CompiledOperation(compile_block(model, options), normalize_flows, opposing_residuals))
+
+        prior = previous.get(target_ids)
+        if ( prior is not None
+                and prior.kernel.model == model
+                and prior.normalize_flows == normalize_flows
+                and prior.opposing_residuals == opposing_residuals
+            ):
+            operations.append(prior)
+        else:
+            kernel = compile_block(model, options)
+            op = CompiledOperation(kernel, normalize_flows, opposing_residuals)
+            operations.append(op)
 
     return tuple(operations)
 
@@ -131,24 +203,25 @@ def compile_block(model: BlockLP, options: CompileOptions):
         # each parent chooses between two shared routes.  Compile that pattern
         # directly instead of asking generic Fourier-Motzkin elimination to
         # enumerate every possible child split.
-        operation = try_compile_parent_group_formula(model)
-        if operation is not None:
-            return operation
+        with formula_compile_time_limit(options.formula_compile_timeout_seconds):
+            operation = try_compile_parent_group_formula(model)
+            if operation is not None:
+                return operation
 
-        operation = try_compile_scalar_formula(
-            model,
-            max_rows=options.max_rows,
-            max_variables=options.max_formula_variables,
-        )
-        if operation is not None:
-            return operation
+            operation = try_compile_scalar_formula(
+                model,
+                max_rows=options.max_rows,
+                max_variables=options.max_formula_variables,
+            )
+            if operation is not None:
+                return operation
 
     return LPKernel(model)
 
 
 def try_compile_parent_group_formula(lp_model):
     """Compile recognized two-route parent feasibility to a scalar formula."""
-    from .formula import FormulaUnsupported
+    from .formula import FormulaTooLarge, FormulaUnsupported
     from .group_formula import compile_parent_group_program
 
     targets = set(lp_model.updates)
@@ -165,7 +238,7 @@ def try_compile_parent_group_formula(lp_model):
 
     try:
         program = compile_parent_group_program(lp_model)
-    except (FormulaUnsupported, ValueError, ArithmeticError, OverflowError):
+    except (FormulaTooLarge, FormulaUnsupported, ValueError, ArithmeticError, OverflowError):
         return None
 
     return ScalarFormulaKernel(
@@ -176,8 +249,8 @@ def try_compile_parent_group_formula(lp_model):
     )
 
 
-def _priority_blocks(transactions):
-    classes = {}
+def _priority_blocks(transactions) -> list[PriorityBlock]:
+    priority_classes = {}
     seen = set()
     for txn, key in transactions:
         if txn.id in seen:
@@ -185,17 +258,22 @@ def _priority_blocks(transactions):
         seen.add(txn.id)
         if isinstance(txn, PathTrxn) and txn.is_slack:
             continue
-        if key not in classes:
+        if key not in priority_classes:
             # Preserve the historical numeric label for callers displaying blocks.
             label = txn.priority
-            if len(key) > 1 and label <= classes[key[:-1]].priority_order:
-                label = classes[key[:-1]].priority_order + 1e-5
-            classes[key] = PriorityBlock([], label, key)
-        classes[key].trxns.append(txn)
-    return [classes[key] for key in sorted(classes)]
+            if len(key) > 1 and label <= priority_classes[key[:-1]].priority_order:
+                label = priority_classes[key[:-1]].priority_order + 1e-5
+            priority_classes[key] = PriorityBlock([], label, key)
+        priority_classes[key].trxns.append(txn)
+    return [priority_classes[key] for key in sorted(priority_classes)]
 
 
-def _block_scope(block, checked, layout):
+def _block_scope(
+    block: PriorityBlock,
+    checked: CheckedInput,
+    layout: RuntimeSlots,
+    eligible: set[str]
+):
     """Find group paths required to demonstrate a feasible allocation."""
     target_ids = [txn.id for txn in block.trxns]
     class_path = block.priority_path or (block.priority_order,)
@@ -207,33 +285,35 @@ def _block_scope(block, checked, layout):
     for name in target_ids:
         transaction = layout.transactions[name]
         if isinstance(transaction, TrxnGroup):
-            included.update(layout.descendants(name))
+            included.update(layout.descendants(name) & eligible)
 
     # Preserve every unfinished peer award while choosing child routes. Later
     # children can demonstrate a feasible completion without committing it.
     unfinished = {}
     for group_id in layout.groups:
         parent_path = checked.schedule.priority_paths[group_id]
-        if parent_path != class_path[:len(parent_path)] or len(parent_path) == len(class_path):
+        if (group_id not in eligible or parent_path != class_path[:len(parent_path)]
+                or len(parent_path) == len(class_path)):
             continue
         group = layout.transactions[group_id]
         children = [child.id for child in group.children_trxns
-                    if checked.schedule.priority_paths[child.id] >= class_path]
+                    if child.id in eligible and checked.schedule.priority_paths[child.id] >= class_path]
         if children:
             unfinished[group_id] = children
             for child_id in children:
-                included.update(layout.descendants(child_id))
+                included.update(layout.descendants(child_id) & eligible)
 
     return included, unfinished
 
 
 def build_block_lp(
-        checked,
+        checked: CheckedInput,
         block: PriorityBlock,
         layout: RuntimeSlots,
         *,
         counterflow: bool = False,
         include_group_endpoints: bool = False,
+        eligible: set[str] | None = None,
     ) -> BlockLP:
     """Build the incremental LP used to allocate one priority block.
 
@@ -283,7 +363,10 @@ def build_block_lp(
         if checked.schedule.priority_paths[transaction.id] != class_path:
             raise ValueError(f"Priority mismatch for {transaction.id!r}")
 
-    included, unfinished = _block_scope(block, checked, layout)
+    if eligible is None:
+        eligible = set(layout.transactions.keys())
+
+    included, unfinished = _block_scope(block, checked, layout, eligible)
 
     # Counterflow completion: identify the reservoir-edge net-flow rows that
     # need to be active. Both storage fills and releases may use real future
@@ -326,7 +409,7 @@ def build_block_lp(
             witnesses = counterflow_witnesses.setdefault(key, [])
             for transaction, item in checked.schedule.lookup_flow_trxns[flow_id]:
                 name = transaction.id
-                if (name not in layout.transactions
+                if (name not in eligible
                         or checked.schedule.priority_paths[name] < class_path
                         or (1 if item.factor > 0 else -1) != -target_direction):
                     continue
@@ -659,6 +742,8 @@ def build_block_lp(
             upper=layout.groups[name],
         )
         for child in transaction.children_trxns:
+            if child.id not in eligible:
+                continue
             set_coefficient(constraint_name, child.id, 1.0)
         set_coefficient(constraint_name, name, -1.0)
 

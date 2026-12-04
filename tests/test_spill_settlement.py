@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from ut_water_apportionment import (
     AccountingGraph, CompileOptions, FlowComponentsTypes, FlowMeasurement,
-    InterzoneFlow, MeasurementCollection, MeasurementSeries, PathTrxn,
+    InterzoneFlow, MeasurementCollection, MeasurementSeries, NaturalFlowMode, PathTrxn,
     SolverInput, TrxnGroup, TrxnPathItem, Zone, ZoneAccount, ZoneTypes, compile as compile_plan, solve,
 )
 
@@ -17,10 +17,10 @@ from ut_water_apportionment import (
 DAY = "2025-01-01"
 
 
-def river_problem(zones, readings, transactions):
+def river_problem(zones, readings, transactions, *, bidirectional=("RES",)):
     """Each reading gives the destination and measured outflow from RIVER."""
     flows = [
-        InterzoneFlow(name, "RIVER", destination, bidirectional=(destination == "RES"),
+        InterzoneFlow(name, "RIVER", destination, bidirectional=destination in bidirectional,
                       flow_measurements=[FlowMeasurement(name)])
         for name, destination, _ in readings
     ]
@@ -55,9 +55,8 @@ class SpillSettlementTests(unittest.TestCase):
         a reverse accounting leg on a one-way flow. It leaves no outlet demand
         for WITNESS, so the whole measured reservoir release is spill.
 
-        Clearing the day now lets SENIOR take 4. A fill could appear possible
-        if WITNESS delivered the remaining 2. JUNIOR takes those 2 before
-        WITNESS, so crediting the fill would leave 8 cfs of unexplained release.
+        JUNIOR keeps the full diversion, and the credited release is reserved
+        on the reservoir edge. SENIOR and FILL both receive zero in replay.
         """
         problem = river_problem(
             [Zone("RES", ZoneTypes.STORAGE), Zone("PAPER", ZoneTypes.STORAGE),
@@ -65,12 +64,12 @@ class SpillSettlementTests(unittest.TestCase):
             [("RELEASE", "RES", -6), ("OTHER_SOURCE", "PAPER", 0), ("DIV", "USE", 6)],
             [
                 PathTrxn("SENIOR", priority=1, upper_limit=4,
-                         path=[TrxnPathItem("DIV", expected_values=[4])]),
+                         path=[TrxnPathItem("DIV", expected_values=[0])]),
                 PathTrxn("FILL", priority=2, upper_limit=6,
                          path=[TrxnPathItem("RELEASE", expected_values=[0])]),
                 PathTrxn("JUNIOR", priority=3, upper_limit=6, path=[
-                    TrxnPathItem("OTHER_SOURCE", factor=-1, expected_values=[-2]),
-                    TrxnPathItem("DIV", expected_values=[2]),
+                    TrxnPathItem("OTHER_SOURCE", factor=-1, expected_values=[-6]),
+                    TrxnPathItem("DIV", expected_values=[6]),
                 ]),
                 PathTrxn("WITNESS", priority=4, upper_limit=6, path=[
                     TrxnPathItem("RELEASE", factor=-1, expected_values=[0]),
@@ -80,14 +79,12 @@ class SpillSettlementTests(unittest.TestCase):
         )
         self.check_spill(problem, -6)
 
-    def test_cottonwood_storage_deliveries_can_change_outlets(self):
-        """Hold the 8 cfs spill fixed while two delivery paths exchange 2 cfs.
+    def test_cottonwood_storage_deliveries_keep_their_outlets(self):
+        """The 8 cfs of spill leaves both 2 cfs storage deliveries intact.
 
-        The river supplies 4 cfs and RES releases 12. Its account can deliver
-        4 cfs. On the first pass the senior group takes 2 at A and 2 at B.
-        Storage then delivers 2 to each outlet. Once the 8 cfs spill is usable,
-        the two equal children can take 4 each. All 4 cfs of storage delivery
-        must go to B, and the intervening junior diversion must give way.
+        The senior group's two children take 2 cfs each in the first pass.
+        After both storage deliveries, only B has remaining room, so all
+        4 cfs of the group's replay award goes to B.
         """
         account = ZoneAccount("ACCOUNT", starting_balance=4, balance_floor=0)
         problem = river_problem(
@@ -96,60 +93,153 @@ class SpillSettlementTests(unittest.TestCase):
             [
                 TrxnGroup("GROUP", priority=1, upper_limit=8, children_trxns=[
                     PathTrxn("CHILD_A", priority=1, upper_limit=8,
-                             path=[TrxnPathItem("A", expected_values=[4])]),
+                             path=[TrxnPathItem("A", expected_values=[2])]),
                     PathTrxn("CHILD_B", priority=1, upper_limit=8,
-                             path=[TrxnPathItem("B", expected_values=[4])]),
+                             path=[TrxnPathItem("B", expected_values=[6])]),
                 ]),
                 PathTrxn("JUNIOR", priority=2, upper_limit=4,
                          path=[TrxnPathItem("B", expected_values=[0])]),
                 PathTrxn("STORE_A", priority=3, upper_limit=4, from_account="ACCOUNT",
-                         path=[TrxnPathItem("RELEASE", factor=-1, expected_values=[0]),
-                               TrxnPathItem("A", expected_values=[0])]),
+                         path=[TrxnPathItem("RELEASE", factor=-1, expected_values=[-2]),
+                               TrxnPathItem("A", expected_values=[2])]),
                 PathTrxn("STORE_B", priority=4, upper_limit=4, from_account="ACCOUNT",
-                         path=[TrxnPathItem("RELEASE", factor=-1, expected_values=[-4]),
-                               TrxnPathItem("B", expected_values=[4])]),
+                         path=[TrxnPathItem("RELEASE", factor=-1, expected_values=[-2]),
+                               TrxnPathItem("B", expected_values=[2])]),
             ],
         )
         self.check_spill(problem, -8)
 
-    def test_spill_settlement_retries_infeasible_presolve(self):
-        from scipy.optimize import OptimizeResult, linprog
+    def test_initial_priority_check_catches_storage_delivery_displacing_senior(self):
+        problem = river_problem(
+            [Zone("RES", ZoneTypes.STORAGE), Zone("USE", ZoneTypes.USE)],
+            [("RELEASE", "RES", -4), ("DIV", "USE", 4), ("OTHER", "USE", 4)],
+            [
+                PathTrxn("NATURAL", priority=1, upper_limit=4,
+                         path=[TrxnPathItem("DIV", expected_values=[4])]),
+                PathTrxn("DELIVERY", priority=2, upper_limit=4, path=[
+                    TrxnPathItem("RELEASE", factor=-1, expected_values=[0]),
+                    TrxnPathItem("DIV", expected_values=[0]),
+                ]),
+            ],
+        )
+        self.check_spill(problem, -4)
 
+        plan = compile_plan(problem)
+        namespace = plan._executor.__globals__
+        senior, storage = namespace["_block_0"], namespace["_block_1"]
+
+        def allocate_junior_first(state, day, deferrals):
+            return storage(state, deferrals) + senior(state)
+
+        with patch.dict(namespace, _allocate_day=allocate_junior_first):
+            with self.assertRaisesRegex(AssertionError, r"Priority violation.*'NATURAL'.*initial allocation"):
+                plan.solve(check_priority=True)
+
+    def test_senior_peers_share_available_spill_room_before_junior(self):
         problem = river_problem(
             [Zone("RES", ZoneTypes.STORAGE), Zone("USE", ZoneTypes.USE)],
             [("RELEASE", "RES", -8), ("DIV", "USE", 10), ("OUTLET", "USE", 2)],
             [
-                PathTrxn(name, priority=1, upper_limit=10,
-                         path=[TrxnPathItem("DIV", expected_values=[5])])
-                for name in ("A", "B")
-            ] + [
-                PathTrxn("DELIVERY", priority=2, upper_limit=2, path=[
+                PathTrxn("A", priority=1, upper_limit=12,
+                         path=[TrxnPathItem("DIV", expected_values=[20 / 3])]),
+                PathTrxn("B", priority=1, upper_limit=6,
+                         path=[TrxnPathItem("DIV", expected_values=[10 / 3])]),
+                PathTrxn("JUNIOR", priority=2, upper_limit=10,
+                         path=[TrxnPathItem("DIV", expected_values=[0])]),
+                PathTrxn("DELIVERY", priority=3, upper_limit=2, path=[
                     TrxnPathItem("RELEASE", factor=-1, expected_values=[-2]),
                     TrxnPathItem("OUTLET", expected_values=[2]),
                 ]),
             ],
         )
+        self.check_spill(problem, -6)
 
-        # Reproduce the two HiGHS outcomes without depending on the version's
-        # presolver to exhibit the July 29 numerical failure.
-        calls = []
+        plan = compile_plan(problem)
+        namespace = plan._executor.__globals__
+        check_replay = namespace["_check_replay_priority"]
 
-        def report_infeasible_once(*args, **kwargs):
-            options = kwargs.get("options", {})
-            if options.get("dual_feasibility_tolerance") == 1e-9:
-                calls.append(options)
-                if len(calls) == 1:
-                    return OptimizeResult(status=2, success=False, message="Infeasible")
-            return linprog(*args, **kwargs)
+        def award_spill_to_junior(day, opening, final, deferrals):
+            final[namespace["S_ALLOCATED_A"]] -= 1
+            final[namespace["S_ALLOCATED_JUNIOR"]] += 1
+            check_replay(day, opening, final, deferrals)
 
-        with patch("scipy.optimize.linprog", side_effect=report_infeasible_once):
-            result = solve(problem, check_expected_values=True)
+        with patch.dict(namespace, _check_replay_priority=award_spill_to_junior):
+            with self.assertRaisesRegex(AssertionError, r"Priority violation.*'A'.*spill replay"):
+                plan.solve(check_priority=True)
 
-        self.assertGreaterEqual(len(calls), 2)
-        self.assertEqual(calls[1], {**calls[0], "presolve": False})
-        spill, = result.get_result_value(date=DAY, flow_id="RELEASE",
-                                         trxn_id="SLACK_RES_TO_RIVER_RELEASE")
-        self.assertAlmostEqual(spill.value, -6.0)
+    def test_mixed_group_replays_only_eligible_children_with_remaining_parent_limit(self):
+        problem = river_problem(
+            [Zone("RES", ZoneTypes.STORAGE), Zone("USE", ZoneTypes.USE)],
+            [("RELEASE", "RES", -10), ("DIV", "USE", 9), ("OUTLET", "USE", 3)],
+            [TrxnGroup("PARENT", priority=1, upper_limit=5, children_trxns=[
+                PathTrxn("NATURAL", priority=1, upper_limit=9,
+                         path=[TrxnPathItem("DIV", expected_values=[2])]),
+                PathTrxn("STORAGE", priority=2, upper_limit=3, path=[
+                    TrxnPathItem("RELEASE", factor=-1, expected_values=[-3]),
+                    TrxnPathItem("OUTLET", expected_values=[3]),
+                ]),
+            ])],
+        )
+        self.check_spill(problem, -7)
+
+        # Give the parent 2 cfs of replay room. The first pass still gives
+        # its children the same 2 + 3 cfs, and the replay only adds to NATURAL.
+        problem.txns[0].upper_limit = 7
+        problem.txns[0].children_trxns[0].path[0].expected_values = [4]
+        self.check_spill(problem, -7)
+
+    def test_replay_fill_cannot_use_a_new_storage_delivery_as_witness(self):
+        problem = river_problem(
+            [Zone("RES", ZoneTypes.STORAGE), Zone("OTHER_RES", ZoneTypes.STORAGE),
+             Zone("USE", ZoneTypes.USE)],
+            [("RELEASE", "RES", -6), ("OTHER_EDGE", "OTHER_RES", 0), ("DIV", "USE", 6)],
+            [
+                PathTrxn("FILL", priority=1, upper_limit=6,
+                         path=[TrxnPathItem("OTHER_EDGE", expected_values=[0])]),
+                PathTrxn("WITNESS", priority=2, upper_limit=6, path=[
+                    TrxnPathItem("OTHER_EDGE", factor=-1, expected_values=[0]),
+                    TrxnPathItem("DIV", expected_values=[0]),
+                ]),
+                PathTrxn("NATURAL", priority=3, upper_limit=6,
+                         path=[TrxnPathItem("DIV", expected_values=[6])]),
+            ],
+            bidirectional=("RES", "OTHER_RES"),
+        )
+        self.check_spill(problem, -6)
+
+    def test_initial_and_replay_awards_count_once_against_cumulative_limit(self):
+        problem = river_problem(
+            [Zone("RES", ZoneTypes.STORAGE), Zone("USE", ZoneTypes.USE)],
+            [("RELEASE", "RES", -6), ("DIV", "USE", 8)],
+            [TrxnGroup("PARENT", priority=1, upper_limit=8, cumulative_limit=9, children_trxns=[
+                PathTrxn("NATURAL", priority=1, upper_limit=8,
+                         path=[TrxnPathItem("DIV", expected_values=[8, 1])]),
+            ])],
+        )
+        problem.end_date = "2025-01-02"
+        problem.measurements = MeasurementCollection(
+            [MeasurementSeries("RELEASE", [-6, -6]), MeasurementSeries("DIV", [8, 8])],
+            DAY, problem.end_date,
+        )
+        solve(problem, check_expected_values=True)
+
+    def test_spill_credits_only_release_not_already_counted_as_natural_flow(self):
+        problem = river_problem(
+            [Zone("RES", ZoneTypes.STORAGE), Zone("USE", ZoneTypes.USE)],
+            [("RELEASE", "RES", -6), ("DIV", "USE", 10)],
+            [PathTrxn("NATURAL", priority=1, upper_limit=10,
+                      path=[TrxnPathItem("DIV", expected_values=[6])])],
+        )
+        flows = {flow.id: flow for flow in problem.accounting_graph.interzone_flows}
+        release = flows["RELEASE"]
+        release.natural_flow_mode = NaturalFlowMode.SPECIFIED
+        release.nf_measurements = [FlowMeasurement("RELEASE_NF")]
+        flows["GAIN"].natural_flow_mode = NaturalFlowMode.ZERO
+        problem.measurements = MeasurementCollection([
+            MeasurementSeries("RELEASE", [-6]), MeasurementSeries("RELEASE_NF", [-4]),
+            MeasurementSeries("DIV", [10]),
+        ], DAY, DAY)
+        self.check_spill(problem, -6)
 
     def test_provo_nearly_tied_reported_group_totals(self):
         """A child-sum discrepancy of 5e-8 cfs cannot justify taking a peer's award.
@@ -183,8 +273,8 @@ class SpillSettlementTests(unittest.TestCase):
         small = namespace["S_ALLOCATED_SMALL_A"]
 
         def with_transfer(shift):
-            def allocate(state, day):
-                calls = allocate_day(state, day)
+            def allocate(state, day, deferrals):
+                calls = allocate_day(state, day, deferrals)
                 state[large] -= shift
                 state[small] += shift
                 return calls
@@ -243,8 +333,8 @@ class SpillSettlementTests(unittest.TestCase):
         override = """
 _allocate_correctly = _allocate_day
 
-def _allocate_day(state, day):
-    calls = _allocate_correctly(state, day)
+def _allocate_day(state, day, deferrals):
+    calls = _allocate_correctly(state, day, deferrals)
     senior = state[S_ALLOCATED_SENIOR]
     state[S_ALLOCATED_SENIOR] = state[S_ALLOCATED_JUNIOR]
     state[S_ALLOCATED_JUNIOR] = senior

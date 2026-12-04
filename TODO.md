@@ -1,3 +1,15 @@
+
+There are build_* functions in both blocks.py and state.py. These should only provide data structures and be located in one file or the other, not sure there is a reason to keep both.
+
+Move input.validate_period() from the SolverInput into the state.py file.
+
+
+
+
+
+
+
+
 BlockLP and PriorityBlock are still mutable: PriorityBlock in blocks_3.py mutates classes[key].trxns.append(txn) on a list, and BlockLP in lp_2.py still uses mutable dict and list fields without frozen=True.
 
 Host Boundary & Encapsulation Leaks -- _verify_priority() reaches into plan._executor.__globals__: In solver_4.py, _verify_priority() scrapes private underscore helpers and constants (_bind_day, _initialize_natural_flow, _apply_spill_credits*, _close_day, DEFAULT_MEASUREMENTS, TOL, SPILL_TOL) out of the exec()ed namespace—and check_priority() compiles a dummy 0-block solver string solely to harvest those globals. If execute() stays the sole public contract of the generated module, either expose a clean host-side day-binding helper over CheckedInput or formalize the generated module's exported entry points in __all__.

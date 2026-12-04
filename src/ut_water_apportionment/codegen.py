@@ -7,7 +7,7 @@ import re
 
 from .settlement import (
     _check_priority_day, _constraint_matrix, _priority_cohorts,
-    _settle_priorities, build_day_rows,
+    build_day_rows,
 )
 from .state import CheckedInput, NFOperations, RuntimeSlots
 
@@ -200,7 +200,8 @@ def _solve_lp(bounds, constraints, *, weights=None, proportions=None):
         b_eq=eq_rhs or None,
         bounds=limits,
         method="highs-ds",
-        options={"primal_feasibility_tolerance": 1e-6},
+        # The committed awards are used as bounds in subsequent blocks.
+        options={"primal_feasibility_tolerance": TOL / 10},
     )
     if not result.success:
         raise SolverError(f"LP for {tuple(bounds)} failed: {result.message}")
@@ -287,11 +288,22 @@ class PythonPlanEmitter:
         self.nf_ops = nf_ops
         self.spill_ops = spill_ops
         self.state_layout = state_layout
+        self.group_slots = {slot.index for slot in state_layout.groups.values()}
+        self.capacity_slots = {
+            slot.index
+            for capacities in (
+                state_layout.limits, state_layout.groups, state_layout.natural_flow,
+                state_layout.measurement_forward_remaining, state_layout.measurement_reverse_remaining,
+                state_layout.account_in_remaining, state_layout.account_out_remaining,
+            )
+            for slot in capacities.values()
+        }
         self.lines: list[str] = []
         self.needs_lp = False
         self.needs_interval = False
         self.commit_functions: list[tuple[dict, str]] = []
         self.slot_names: dict[int, str] = {}
+        self.slots_by_index = {slot.index: slot for slot in state_layout.slots.values()}
         used: set[str] = set()
         for slot in sorted(state_layout.slots.values(), key=lambda value: value.index):
             base = "S_" + _identifier(slot.name).upper()
@@ -667,10 +679,7 @@ class PythonPlanEmitter:
         previous = self.direct_inputs.get(key, (True, tolerance))
         self.direct_inputs[key] = (previous[0] and allow_infinity, min(previous[1], tolerance))
         if value.source_index is not None:
-            source = next(
-                slot for slot in self.state_layout.slots.values()
-                if slot.index == value.source_index
-            )
+            source = self.slots_by_index[value.source_index]
             source_sign = sign * (1 if value.source_factor >= 0 else -1)
             self.require_direct_input(source, sign=source_sign)
 
@@ -859,7 +868,12 @@ class PythonPlanEmitter:
         self.emit("    constraints = [")
         for row in model.constraints:
             coeff = ", ".join(f"{k!r}: {self.scalar(v)}" for k, v in row.coefficients.items())
-            self.emit(f"        ({row.name!r}, {{{coeff}}}, {self.optional_scalar(row.lower)}, {self.optional_scalar(row.upper)}),")
+            lower, upper = self.optional_scalar(row.lower), self.optional_scalar(row.upper)
+            if isinstance(row.lower, Slot) and row.lower == row.upper and row.lower.index in self.group_slots:
+                # Keep the running reservation during proportional allocation.
+                # HiGHS can reject its equality for a sub-tolerance remainder.
+                lower = upper = f"(0.0 if abs({lower}) <= TOL else {lower})"
+            self.emit(f"        ({row.name!r}, {{{coeff}}}, {lower}, {upper}),")
         self.emit("    ]")
         self.emit("    return bounds, constraints")
         self.emit("")
@@ -916,6 +930,12 @@ class PythonPlanEmitter:
         if snapshot:
             for index in sorted(terms):
                 self.emit(f"{indent}state[{self.slot_names[index]}] += _change_{index}")
+        # An exhausted capacity can be slightly negative after an LP-backed
+        # increment. Normalize the capacity used by later blocks.
+        for index in sorted(self.capacity_slots.intersection(terms)):
+            capacity = f"state[{self.slot_names[index]}]"
+            self.emit(f"{indent}if -CAPACITY_TOL <= {capacity} < 0.0:")
+            self.emit(f"{indent}    {capacity} = 0.0")
 
     def emit_direct(self, operation: DirectCalculationKernel, function_name: str):
         bounds = self.direct_bounds(operation)
@@ -1486,52 +1506,57 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    return")
         self.emit("")
 
-    def emit_spill_credit_function(self, name, spill_ops):
-        self.emit(f"def {name}(state):")
-        self.emit("    _total_credit = 0.0")
-        for spill in spill_ops:
-            available = self.slot_names[spill.available.index]
-            capacity = self.slot_names[spill.directional_capacity.index]
-            self.emit(f"    # Spill/import credit on {spill.flow_id!r} into {spill.receiving_zone!r}")
-            self.emit(f"    _signed = float(state[{available}])")
-            self.emit(f"    _residual = max(0.0, _signed * {_py_float(spill.factor)})")
-            self.emit("    if _residual > SPILL_TOL:")
-            self.emit(f"        state[{available}] = 0.0")
-            self.emit(f"        state[{capacity}] = 0.0")
-            endpoint = "to" if spill.factor > 0 else "from"
-            self.emit(f"        _credit = _deliver(state, {self._loss_factor_slot(spill.flow_id, endpoint)}, _residual)")
-            self.emit("        if _credit > SPILL_TOL:")
-            self.emit("            _total_credit += _credit")
-            self.emit(f"            {self._adjust_remaining_name(spill.receiving_zone)}(state, _credit)")
-        self.emit("    return _total_credit")
-        self.emit("")
-
-    def emit_spill_schedule(self, operations):
-        """Schedule each release once its storage claimants have had a turn."""
-        end_of_sweep = len(operations)
-        delivery_blocks = {}
-        for completed, operation in enumerate(operations, start=1):
-            model = operation.kernel.model
-            # A coupled block can have provisional blockers and later witnesses.
-            if not operation.normalize_flows and len(model.variables) == len(model.updates) == 1:
-                delivery_blocks[next(iter(model.updates))] = completed
-
-        credits_after = {}
-        for spill in self.spill_ops:
-            completed = end_of_sweep
-            if spill.delivery_claimants is not None:
-                completed = max(
-                    (delivery_blocks.get(name, end_of_sweep) for name in spill.delivery_claimants),
-                    default=0,
-                )
-            credits_after.setdefault(completed, []).append(spill)
+    def settled_spill_schedule(self, operations):
+        """Find storage releases that can be credited before a later priority class."""
+        completed = {}
+        for i, op in enumerate(operations, start=1):
+            model = op.kernel.model
+            if not op.normalize_flows and len(model.variables) == len(model.updates) == 1:
+                completed[next(iter(model.updates))] = i
 
         schedule = {}
-        for completed, spills in credits_after.items():
-            name = f"_apply_spill_credits_after_{completed}_blocks"
-            self.emit_spill_credit_function(name, spills)
-            schedule[completed] = name
-        return schedule
+        for index, spill in enumerate(self.spill_ops):
+            if spill.settled_claimants:
+                last = max(completed.get(name, len(operations)) for name in spill.settled_claimants)
+                if last < len(operations):
+                    schedule.setdefault(last, []).append((index, spill))
+        return dict(sorted(schedule.items()))
+
+    def emit_spill_credit_function(self, name, spills):
+        layout = self.state_layout
+        self.emit(f"def {name}(state, releases, whole_day=None):")
+        self.emit("    credited = False")
+        for i, spill in spills:
+            available = self.slot_ref(spill.available)
+            sign = spill.factor
+            remaining = layout.measurement_forward_remaining if sign > 0 else layout.measurement_reverse_remaining
+            capacity = self.slot_ref(remaining[spill.flow_id])
+            self.emit(f"    # Reserve the unassigned measured release on {spill.flow_id!r}.")
+            self.emit(f"    measured = releases[{i}]")
+            self.emit(f"    release = min(measured, {sign} * {available})")
+            self.emit(f"    releases[{i}] = max(0.0, release)")
+            self.emit("    if release > SPILL_TOL:")
+            # Keep the physical residual for slack reporting.
+            self.emit(f"        {available} -= {sign} * release")
+            self.emit(f"        {capacity} = max(0.0, {capacity} - release)")
+            endpoint = "to" if sign > 0 else "from"
+            loss = self._loss_factor_slot(spill.flow_id, endpoint)
+            adjust = self._adjust_remaining_name(spill.receiving_zone)
+            natural = self.slot_ref(layout.flow_natural[spill.flow_id])
+            self.emit(f"        already_natural = max(0.0, {sign} * {natural})")
+            if sign > 0 and spill.flow_id in layout.boundary_natural_active:
+                active = self.slot_ref(layout.boundary_natural_active[spill.flow_id])
+                self.emit(f"        if {active} >= 0.5:")
+                self.emit("            # A downstream boundary already accounts for the measured residual.")
+                self.emit("            already_natural = measured")
+            self.emit(f"        credit = _deliver(state, {loss}, max(0.0, release - already_natural))")
+            self.emit("        if credit > NF_TOL:")
+            self.emit("            credited = True")
+            self.emit(f"            {adjust}(state, credit)")
+            self.emit("            if whole_day is not None:")
+            self.emit(f"                {adjust}(whole_day, credit)")
+        self.emit("    return credited")
+        self.emit("")
 
     def allocation_values(self, slots, names, *, state="state"):
         return "[" + ", ".join(f"{state}[{self.slot_names[slots[n].index]}]" for n in names) + "]"
@@ -1539,17 +1564,13 @@ def _required_inflow(state, factor_slot, remaining):
     def terms_expr(self, terms):
         return "{" + ", ".join(f"{i}: {self.scalar(c)}" for i, c in terms.items()) + "}"
 
-    def emit_day_rows(self, rows, counterflows):
-        """Bind the shared full-day constraints to the day's opening state."""
-        self.emit("def _day_rows(state):")
-        self.emit("    return [")
+    def emit_day_rows(self, phase, rows, counterflows):
+        """Bind the phase's resource constraints to its opening state."""
+        self.emit(f"def _{phase}_rows(state, current):")
+        self.emit("    rows = [")
         for terms, bound, sign in rows:
             self.emit(f"        ({self.terms_expr(terms)}, {self.scalar(bound)}, {sign}),")
         self.emit("    ]")
-        self.emit("")
-
-        self.emit("def _counterflow_rows(state, current):")
-        self.emit("    rows = []")
         for slot, forward, reverse in counterflows:
             measured = self.slot_ref(slot)
             self.emit(f"    if abs({measured}) > TOL:")
@@ -1559,24 +1580,58 @@ def _required_inflow(state, factor_slot, remaining):
                 self.emit(f"        rows.append((terms, max({sign} * {measured}, gross), {sign}))")
         self.emit("    return rows")
         self.emit("")
-        self.emit(getsource(_constraint_matrix))
 
-    def emit_priority_check(self, names, groups, releases):
-        """Check final awards once per day using unspent capacities and final spill."""
+    def emit_spill_bound_updates(self, schedule, operations, rows):
+        """Apply each settled release at the same priority boundary as allocation."""
         layout = self.state_layout
+        affected = set(layout.natural_flow.values())
+        affected.update(layout.measurement_forward_remaining[spill.flow_id]
+                        for spills in schedule.values() for _, spill in spills)
+        slots = tuple((i, bound.index) for i, (_, bound, _) in enumerate(rows) if bound in affected)
+        self.emit("def _spill_bound_updates(state, releases):")
+        self.emit("    state = state.copy()")
+        self.emit("    releases = releases.copy()")
+        self.emit(f"    changed_rows = {slots!r}")
+        self.emit("    updates = []")
+        for completed, spills in schedule.items():
+            target = next(iter(operations[completed].kernel.model.updates))
+            rank = self.checked.schedule.priority_paths[target]
+            selected = " or ".join(f"releases[{i}] > SPILL_TOL" for i, _ in spills)
+            self.emit(f"    if {selected}:")
+            self.emit(f"        _apply_spill_after_{completed}_blocks(state, releases)")
+            self.emit(f"        updates.append(({rank!r}, [(row, state[slot]) for row, slot in changed_rows]))")
+        self.emit("    return updates")
+        self.emit("")
+
+    def emit_priority_check(self, phase, names, *, settled_spill=None, operations=()):
+        layout = self.state_layout
+        index = {name: i for i, name in enumerate(names)}
         ranks = tuple(self.checked.schedule.priority_paths[name] for name in names)
-        self.emit(getsource(_priority_cohorts))
-        self.emit(getsource(_check_priority_day))
-        self.emit("def _check_day_priority(day, state, final):")
+        groups = tuple(
+            (index[name], tuple(index[child.id] for child in layout.transactions[name].children_trxns
+                                if child.id in index))
+            for name in layout.groups if name in index
+        )
+        groups = tuple(sorted(groups, key=lambda group: len(ranks[group[0]]), reverse=True))
+        rows, flows, counterflows = build_day_rows(self.checked, layout, index, groups)
+        self.emit_day_rows(phase, rows, counterflows)
+        extra = ", *, completion=False" if phase == "initial" else ""
+        if settled_spill:
+            self.emit_spill_bound_updates(settled_spill, operations, rows)
+            extra += ", initial_releases=None"
+        self.emit(f"def _check_{phase}_priority(day, state, final, deferrals=None, releases=None{extra}):")
         self.emit("    import numpy as np")
         self.emit(f"    names = {names!r}")
         self.emit(f"    ranks = {ranks!r}")
         self.emit(f"    groups = {groups!r}")
         self.emit("    tol = 1e-6")
         self.emit(f"    current = np.asarray({self.allocation_values(layout.allocated, names, state='final')})")
+        if phase == "initial":
+            self.emit("    if completion:")
+            self.emit(f"        current -= {self.allocation_values(layout.allocated, names)}")
         self.emit("    invalid = np.flatnonzero(~np.isfinite(current) | (current < -tol))")
         self.emit("    if len(invalid):")
-        self.emit("        raise AssertionError(f'Invalid priority-check award for {names[invalid[0]]!r} on {day}')")
+        self.emit("        raise ValueError(f'Invalid priority-check award for {names[invalid[0]]!r} on {day}')")
         self.emit("    np.maximum(current, 0.0, out=current)")
         self.emit("    for parent, children in groups:")
         self.emit("        current[parent] = current[list(children)].sum()")
@@ -1584,77 +1639,79 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    if not np.any(caps > current + tol):")
         self.emit("        return")
         self.emit(f"    refs = np.asarray({self.allocation_values(layout.reference_cfs, names)})")
-        self.emit("    spill_rows = []")
-        for spec, terms in releases:
-            measured = self.slot_ref(layout.measurements[spec.flow_id])
-            endpoint = "to" if spec.factor > 0 else "from"
-            loss = self._loss_factor_slot(spec.flow_id, endpoint)
-            sign = spec.factor
-            self.emit(f"    # Reconstruct the unassigned release on {spec.flow_id!r} from final awards.")
-            self.emit(f"    terms = {self.terms_expr(terms)}")
-            self.emit(f"    residual = {measured} - sum(current[i] * c for i, c in terms.items())")
-            self.emit(f"    if {sign} * residual > SPILL_TOL:")
-            self.emit(f"        credit = _deliver(state, {loss}, {sign} * residual)")
-            self.emit("        if credit > SPILL_TOL:")
-            self.emit(f"            {self._adjust_remaining_name(spec.receiving_zone)}(state, credit)")
-            if terms:
-                self.emit(f"        assigned = {measured} - residual")
-                self.emit("        spill_rows.extend(((terms, assigned, 1), (terms, -assigned, -1)))")
-                self.emit(f"    elif {sign} * {measured} > SPILL_TOL:")
-                self.emit("        # The alternate cannot turn an assigned delivery into new spill.")
-                self.emit(f"        spill_rows.append((terms, {-sign} * {measured}, {-sign}))")
-        self.emit("    rows = _day_rows(state) + _counterflow_rows(state, current) + spill_rows")
-        self.emit("    _check_priority_day(day, names, ranks, current, caps, refs, groups, rows, tol)")
+        self.emit(f"    rows = _{phase}_rows(state, current)")
+        if phase == "initial":
+            for i, spec in enumerate(self.spill_ops):
+                forward, reverse = flows.get(spec.flow_id, ({}, {}))
+                if not (forward or reverse):
+                    continue
+                measured = self.slot_ref(layout.measurements[spec.flow_id])
+                sign = spec.factor
+                self.emit(f"    terms = {self.terms_expr(forward | reverse)}")
+                self.emit(f"    if releases is not None and releases[{i}] > SPILL_TOL:")
+                self.emit(f"        assigned = {measured} - {sign} * releases[{i}]")
+                self.emit("        rows.extend(((terms, assigned, 1), (terms, -assigned, -1)))")
+            self.emit("    if completion:")
+            self.emit("        phase = 'counterflow completion'")
+            self.emit("    else:")
+            self.emit("        phase = 'initial allocation' if releases is None else 'whole-day reallocation'")
+        else:
+            self.emit("    phase = 'spill replay'")
+        limit_slots = tuple(layout.limits[name].index for name in names)
+        self.emit(f"    limit_slots = {limit_slots!r}")
+        self.emit("    deferred = {rank: [i for i, slot in enumerate(limit_slots) if slot in slots]")
+        self.emit("                for rank, slots in (deferrals or {}).items()}")
+        if settled_spill:
+            self.emit("    updates = _spill_bound_updates(state, initial_releases) if initial_releases is not None else ()")
+        self.emit("    _check_priority_day(day, names, ranks, current, caps, refs, groups, rows, tol,")
+        bound_updates = ", bound_updates=updates" if settled_spill else ""
+        self.emit(f"                        phase=phase, deferred=deferred{bound_updates})")
         self.emit("")
 
-    def emit_spill_settlement(self, operations, names, index, releases):
-        """Emit the late-spill allocation using the discovered residual releases."""
+    def emit_spill_replay_driver(self, replay, block_names, names, settled_spill):
         layout = self.state_layout
-        classes = [tuple(index[name] for name in op.kernel.model.updates) for op in operations]
-
-        self.emit(getsource(_settle_priorities))
-        self.emit("def _settle_spill(state, discovery):")
-        self.emit("    # state holds the opening measurements, balances and natural flow.")
-        self.emit("    # discovery's physical measurement residuals determine the spill.")
-        self.emit(f"    current = {self.allocation_values(layout.allocated, names, state='discovery')}")
-        self.emit(f"    caps = {self.allocation_values(layout.limits, names)}")
-        self.emit(f"    refs = {self.allocation_values(layout.reference_cfs, names)}")
-        self.emit("    rows = []")
-        self.emit("    reserved = []")
-        self.emit("    # Provisional counterflow can overshoot the opening measurement.")
-        self.emit("    # A reservoir can spill at most its observed release.")
-        for spec, terms in releases:
-            measured = self.slot_ref(layout.measurements[spec.flow_id])
-            residual = f"discovery[{self.slot_names[layout.measurements[spec.flow_id].index]}]"
-            sign = spec.factor
-            endpoint = "to" if sign > 0 else "from"
-            loss = self._loss_factor_slot(spec.flow_id, endpoint)
-            self.emit(f"    # Preserve the unassigned release on {spec.flow_id!r}.")
-            self.emit(f"    release = min({sign} * {measured}, {sign} * {residual})")
-            self.emit("    if release > SPILL_TOL:")
-            self.emit(f"        reserved.append(({self.slot_names[spec.available.index]}, "
-                      f"{self.slot_names[spec.directional_capacity.index]}, {sign}, release))")
-            self.emit(f"        credit = _deliver(state, {loss}, release)")
-            self.emit("        if credit > SPILL_TOL:")
-            self.emit(f"            {self._adjust_remaining_name(spec.receiving_zone)}(state, credit)")
-            if terms:
-                self.emit(f"        assigned = {measured} - {sign} * release")
-                self.emit(f"        terms = {self.terms_expr(terms)}")
-                self.emit("        rows.extend(((terms, assigned, 1), (terms, -assigned, -1)))")
-                self.emit("    else:")
-                self.emit(f"        rows.append(({self.terms_expr(terms)}, {-sign} * {measured}, {-sign}))")
-        self.emit("    rows.extend(_counterflow_rows(state, current))")
-        self.emit("    rows.extend(_day_rows(state))")
-        self.emit(f"    awards, calls = _settle_priorities(rows, caps, refs, {classes!r}, current)")
-        self.emit("    # Settlement is complete. Apply each absolute award once to opening state.")
-        self.emit("    for available, capacity, sign, release in reserved:")
-        self.emit("        state[available] -= sign * release")
-        self.emit("        state[capacity] -= release")
-        for op in operations:
-            model = op.kernel.model
-            self.emit_commit(model, {name: f"awards[{index[name]}]" for name in model.updates})
-        self.emit_counterflow_normalization(layout.measurement_reverse_remaining, "    ")
-        self.emit("    return calls")
+        extra = ", early_spill" if settled_spill else ""
+        self.emit(f"def _replay_spill(state, day, releases, whole_day, opportunities{extra}):")
+        if settled_spill:
+            self.emit("    if whole_day is not None:")
+            for completed in settled_spill:
+                self.emit(f"        _apply_spill_after_{completed}_blocks(whole_day, releases)")
+        condition = " and not early_spill" if settled_spill else ""
+        self.emit(f"    if not _apply_spill_credits(state, releases, whole_day){condition}:")
+        self.emit("        return 0")
+        self.emit("    lp_solves = 0")
+        for group in reversed(layout.groups):
+            # The initial allocation can carry a reservation created by an
+            # earlier counterflow block. Count the realized child awards.
+            awarded = self.slot_ref(layout.allocated[group])
+            remaining = self.slot_ref(layout.limits[group])
+            children = " + ".join(
+                self.slot_ref(layout.allocated[child.id])
+                for child in layout.transactions[group].children_trxns
+            ) or "0.0"
+            self.emit(f"    realized = {children}")
+            self.emit(f"    {remaining} = max(0.0, {remaining} + ({awarded} - realized))")
+            self.emit(f"    {awarded} = realized")
+        self.emit("    # Track only replay increments in the award slots during this pass.")
+        self.emit(f"    initial = {self.allocation_values(layout.allocated, names)}")
+        for name in names:
+            self.emit(f"    {self.slot_ref(layout.allocated[name])} = 0.0")
+            if name in layout.groups:
+                self.emit(f"    {self.slot_ref(layout.groups[name])} = 0.0")
+        self.emit("    opening = state.copy() if whole_day is not None else None")
+        self.emit("    deferrals = {} if opening is not None else None")
+        self.emit_allocation_blocks(replay, block_names)
+        self.emit("    if opening is not None:")
+        self.emit("        _check_replay_priority(day, opening, state, deferrals)")
+        self.emit("    # Reporting and day-to-day accounting use the combined awards.")
+        for i, name in enumerate(names):
+            self.emit(f"    {self.slot_ref(layout.allocated[name])} += initial[{i}]")
+        self.emit("    if whole_day is not None:")
+        self.emit("        try:")
+        self.emit("            _check_initial_priority(day, whole_day, state, releases=releases)")
+        self.emit("        except AssertionError as opportunity:")
+        self.emit("            opportunities.append(str(opportunity))")
+        self.emit("    return lp_solves")
         self.emit("")
 
     def emit_natural_flow_program(self):
@@ -1680,7 +1737,7 @@ def _required_inflow(state, factor_slot, remaining):
         else:
             raise TypeError(f"Unknown compiled operation: {operation!r}")
 
-    def emit_execute_driver(self, lags: tuple[int, ...]):
+    def emit_execute_driver(self, lags: tuple[int, ...], has_replay, has_counterflow, has_early_spill):
         self.emit("# " + "=" * 76)
         self.emit("# SIMULATION DRIVER")
         self.emit("# " + "=" * 76)
@@ -1691,6 +1748,7 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    balances = dict(INITIAL_ACCOUNT_BALANCES)")
         self.emit("    used = {}")
         self.emit("    rows = []")
+        self.emit("    opportunities = []")
         self.emit("    lp_solves = 0")
         self.emit("    days = 0")
         self.emit("")
@@ -1702,10 +1760,24 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("        _initialize_natural_flow(state)")
         if self.state_layout.transactions:
             self.emit("        opening = state.copy() if check_priority else None")
-        self.emit("        lp_solves += _allocate_day(state, day)")
+        if has_replay:
+            releases = ", ".join(f"{op.factor} * {self.slot_ref(op.available)}" for op in self.spill_ops)
+            self.emit(f"        releases = [{releases}]")
+        self.emit("        deferrals = {}" if has_counterflow else "        deferrals = {} if check_priority else None")
+        if has_early_spill:
+            self.emit("        initial_solves, early_spill = _allocate_day(state, day, deferrals, releases)")
+            self.emit("        lp_solves += initial_solves")
+        else:
+            self.emit("        lp_solves += _allocate_day(state, day, deferrals)")
         if self.state_layout.transactions:
             self.emit("        if check_priority:")
-            self.emit("            _check_day_priority(day, opening, state)")
+            extra = ", initial_releases=releases" if has_early_spill else ""
+            self.emit(f"            _check_initial_priority(day, opening, state, deferrals{extra})")
+        if has_counterflow:
+            self.emit("        lp_solves += _complete_counterflow(state, day, deferrals, check_priority)")
+        if has_replay:
+            extra = ", early_spill" if has_early_spill else ""
+            self.emit(f"        lp_solves += _replay_spill(state, day, releases, opening, opportunities{extra})")
         lag_map = ", ".join(f"{lag}: (current - timedelta(days={lag})).isoformat()" for lag in lags)
         self.emit(f"        dates = {{{lag_map}}}")
         self.emit("        for row in _report_day(state, dates):")
@@ -1722,6 +1794,7 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit('        "apportionments": rows,')
         self.emit('        "execution_days": days,')
         self.emit('        "execution_lp_solves": lp_solves,')
+        self.emit('        "whole_day_reallocation_opportunities": opportunities,')
         self.emit("    }")
         self.emit("")
         self.emit('if __name__ == "__main__":')
@@ -1744,8 +1817,79 @@ def _required_inflow(state, factor_slot, remaining):
             self.emit(f"{indent}{forward} = max(0.0, {available})")
             self.emit(f"{indent}{reverse} = max(0.0, -{available})")
 
-    def build(self, operations) -> str:
-        kernels = tuple(operation.kernel for operation in operations)
+    def emit_allocation_blocks(self, operations, block_names, *, state="state", deferrals="deferrals",
+                               settled_spill=()):
+        parent_guards = set()
+        for completed, op in enumerate(operations, start=1):
+            fn = block_names[id(op)]
+            rank = self.checked.schedule.priority_paths[next(iter(op.kernel.model.updates))]
+            if len(rank) == 1:
+                parent_guards.clear()
+            args = f"{state}, {deferrals}" if op.opposing_residuals else state
+            if op.opposing_residuals:
+                target_limits = {self.state_layout.limits[name] for name in op.kernel.model.updates}
+                new_guards = {
+                    (limit, opposing) for limit, opposing in op.opposing_residuals
+                    if limit not in target_limits and (limit, opposing) not in parent_guards
+                }
+                # Keep the restrictions used to prove a group award while its
+                # children realize it. A committed peer can change the net residual.
+                if new_guards:
+                    indices = sorted((limit.index, opposing.index) for limit, opposing in new_guards)
+                    guards = ", ".join(
+                        f"({limit}, {opposing}): {state}[{self.slot_names[opposing]}]"
+                        for limit, opposing in indices
+                    )
+                    if parent_guards:
+                        self.emit(f"    group_measurements.update({{{guards}}})")
+                    else:
+                        self.emit(f"    group_measurements = {{{guards}}}")
+                    parent_guards.update(new_guards)
+                if len(rank) > 1 and parent_guards.intersection(op.opposing_residuals):
+                    args += ", group_measurements"
+            self.emit(f"    lp_solves += {fn}({args})")
+            if completed in settled_spill:
+                self.emit(f"    early_spill |= _apply_spill_after_{completed}_blocks(state, releases)")
+
+    def emit_counterflow_completion(self, operations, block_names):
+        """Revisit deferred fills and releases before crediting residual spill."""
+        if not self.spill_ops:
+            return False
+        guards = {}
+        for op in operations:
+            if op.opposing_residuals:
+                rank = self.checked.schedule.priority_paths[next(iter(op.kernel.model.updates))]
+                opposing_slots = {}
+                for limit, opposing in op.opposing_residuals:
+                    opposing_slots.setdefault(limit.index, []).append(opposing.index)
+                guards[rank] = opposing_slots
+        if not guards:
+            return False
+
+        flows = {flow_id for op in operations for flow_id in op.normalize_flows}
+        available = tuple(sorted(self.state_layout.measurement_available[flow_id].index for flow_id in flows))
+        self.emit("def _complete_counterflow(state, day, deferrals, check_priority):")
+        self.emit(f"    guards = {guards!r}")
+        self.emit("    if not any(state[limit] > TOL and all(state[slot] <= TOL for slot in guards[rank][limit])")
+        self.emit("               for rank, deferred in deferrals.items() for limit in deferred):")
+        self.emit("        return 0")
+        self.emit("    completed = state.copy()")
+        self.emit("    completion_deferrals = {} if check_priority else None")
+        self.emit("    lp_solves = 0")
+        self.emit_allocation_blocks(operations, block_names, state="completed", deferrals="completion_deferrals")
+        self.emit("    # Commit only if the added counterflow has a corresponding delivery or fill.")
+        self.emit(f"    if all(min(0.0, state[slot]) - TOL <= completed[slot] <= max(0.0, state[slot]) + TOL")
+        self.emit(f"           for slot in {available!r}):")
+        self.emit("        if check_priority:")
+        self.emit("            _check_initial_priority(day, state, completed, completion_deferrals, completion=True)")
+        self.emit("        state[:] = completed")
+        self.emit("    return lp_solves")
+        self.emit("")
+        return True
+
+    def build(self, operations, replay) -> str:
+        all_operations = tuple({id(op): op for op in (*operations, *replay)}.values())
+        kernels = tuple(operation.kernel for operation in all_operations)
 
         self.emit('"""Standalone generated water apportionment solver."""')
         self.emit('__all__ = ["execute"]')
@@ -1755,6 +1899,7 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit(f"TOL = {_py_float(TOL)}")
         self.emit("NF_TOL = 1e-6")
         self.emit("SPILL_TOL = 1e-7")
+        self.emit("CAPACITY_TOL = 1e-6")
         self.emit("")
         self.emit("class SolverError(RuntimeError):")
         self.emit("    pass")
@@ -1785,29 +1930,30 @@ def _required_inflow(state, factor_slot, remaining):
 
         self.prepare_direct_formulas(kernels)
         self.emit_natural_flow_program()
-        spill_schedule = self.emit_spill_schedule(operations)
-        late_spill = any(completed > 0 for completed in spill_schedule)
         layout = self.state_layout
+        settled_spill = self.settled_spill_schedule(operations) if replay else {}
         if layout.transactions:
-            names = tuple(layout.transactions)
-            index = {name: i for i, name in enumerate(names)}
-            groups = tuple(
-                (index[name], tuple(index[child.id] for child in layout.transactions[name].children_trxns))
-                for name in reversed(layout.groups)
-            )
-            rows, releases, counterflows = build_day_rows(
-                self.checked, layout, self.spill_ops, index, groups,
-            )
-            self.emit_day_rows(rows, counterflows)
-            self.emit_priority_check(names, groups, releases)
-            if late_spill:
-                self.emit_spill_settlement(operations, names, index, releases)
+            self.emit(getsource(_constraint_matrix))
+            self.emit(getsource(_priority_cohorts))
+            self.emit(getsource(_check_priority_day))
+            self.emit_priority_check("initial", tuple(layout.transactions), settled_spill=settled_spill,
+                                     operations=operations)
+        if replay:
+            replay_names = tuple(name for op in replay for name in op.kernel.model.updates)
+            settled_indices = set()
+            for completed, spills in settled_spill.items():
+                self.emit_spill_credit_function(f"_apply_spill_after_{completed}_blocks", spills)
+                settled_indices.update(i for i, _ in spills)
+            self.emit_spill_credit_function("_apply_spill_credits",
+                                            [(i, spill) for i, spill in enumerate(self.spill_ops)
+                                             if i not in settled_indices])
+            self.emit_priority_check("replay", replay_names)
 
-        block_names = []
-        for index, operation in enumerate(operations):
+        block_names = {}
+        for index, operation in enumerate(all_operations):
             kernel = operation.kernel
             block_name = f"_block_{index}"
-            block_names.append(block_name)
+            block_names[id(operation)] = block_name
             counterflow = operation.opposing_residuals or operation.normalize_flows
             kernel_name = f"{block_name}_kernel" if counterflow else block_name
             self.emit("# " + "=" * 76)
@@ -1815,16 +1961,27 @@ def _required_inflow(state, factor_slot, remaining):
             self.emit("# " + "=" * 76)
             self.emit_operation(kernel, kernel_name, f"{kernel_name}_fallback")
             if counterflow:
-                self.emit(f"def {block_name}(state):")
+                args = "state, deferrals=None" if operation.opposing_residuals else "state"
+                rank = self.checked.schedule.priority_paths[next(iter(kernel.model.updates))]
+                if operation.opposing_residuals and len(rank) > 1:
+                    args += ", group_measurements=None"
+                self.emit(f"def {block_name}({args}):")
                 if operation.opposing_residuals:
                     self.emit("    # Assign outstanding measured flow before allocating against it.")
+                    if len(rank) > 1:
+                        self.emit("    group_measurements = group_measurements or {}")
                     self.emit("    deferred = {}")
                     for limit, opposing in operation.opposing_residuals:
                         limit_name = self.slot_names[limit.index]
                         opposing_name = self.slot_names[opposing.index]
-                        self.emit(f"    if state[{opposing_name}] > TOL:")
+                        remaining = f"state[{opposing_name}]"
+                        if len(rank) > 1:
+                            remaining = f"group_measurements.get(({limit_name}, {opposing_name}), {remaining})"
+                        self.emit(f"    if {remaining} > TOL:")
                         self.emit(f"        deferred.setdefault({limit_name}, state[{limit_name}])")
                         self.emit(f"        state[{limit_name}] = 0.0")
+                    self.emit("    if deferrals is not None and deferred:")
+                    self.emit(f"        deferrals[{rank!r}] = set(deferred)")
                 self.emit(f"    lp_solves = {kernel_name}(state)")
                 if operation.opposing_residuals:
                     self.emit("    for slot, limit in deferred.items():")
@@ -1834,31 +1991,18 @@ def _required_inflow(state, factor_slot, remaining):
                 self.emit("")
 
         self.emit_direct_validation()
-        self.emit("def _allocate_day(state, day):")
+        extra = ", releases=None" if settled_spill else ""
+        self.emit(f"def _allocate_day(state, day, deferrals=None{extra}):")
         self.emit("    _validate_direct_inputs(state)")
-        if late_spill:
-            self.emit("    opening = state.copy()")
-            self.emit("    discovered_credit = 0.0")
-        if 0 in spill_schedule:
-            self.emit(f"    {spill_schedule[0]}(state)")
         self.emit("    lp_solves = 0")
-        for completed, fn in enumerate(block_names, start=1):
-            self.emit(f"    lp_solves += {fn}(state)")
-            if completed in spill_schedule:
-                self.emit(f"    discovered_credit += {spill_schedule[completed]}(state)")
-        if late_spill:
-            self.emit("    if discovered_credit > 0:")
-            self.emit("        try:")
-            self.emit("            lp_solves += _settle_spill(opening, state)")
-            self.emit("        except RuntimeError as exc:")
-            self.emit("            raise SolverError(f'Spill settlement on {day}: {exc}') from exc")
-            self.emit("        state[:] = opening")
-            self.emit("        return lp_solves")
-        if self.spill_ops:
-            for fn in block_names:
-                self.emit(f"    lp_solves += {fn}(state)")
-        self.emit("    return lp_solves")
+        if settled_spill:
+            self.emit("    early_spill = False")
+        self.emit_allocation_blocks(operations, block_names, settled_spill=settled_spill)
+        self.emit("    return lp_solves, early_spill" if settled_spill else "    return lp_solves")
         self.emit("")
+        has_counterflow = self.emit_counterflow_completion(operations, block_names)
+        if replay:
+            self.emit_spill_replay_driver(replay, block_names, replay_names, settled_spill)
 
         if self.needs_interval:
             self.emit(_SCALAR_INTERVAL_SOURCE)
@@ -1873,7 +2017,7 @@ def _required_inflow(state, factor_slot, remaining):
             if isinstance(txn, PathTrxn)
             for leg in txn.path
         }))
-        self.emit_execute_driver(lags)
+        self.emit_execute_driver(lags, bool(replay), has_counterflow, bool(settled_spill))
         return "\n".join(self.lines)
 
 
@@ -1882,6 +2026,7 @@ def generate_code(
     slots: RuntimeSlots,
     natural_flow: NFOperations,
     blocks,
-    spill
+    spill,
+    replay,
 ) -> str:
-    return PythonPlanEmitter(checked, slots, natural_flow, spill).build(blocks)
+    return PythonPlanEmitter(checked, slots, natural_flow, spill).build(blocks, replay)

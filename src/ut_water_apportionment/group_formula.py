@@ -20,6 +20,7 @@ from .formula import (
     FORMULA_ZERO,
     FormulaUnsupported,
     ScalarFormulaProgram,
+    check_formula_compile_time,
 )
 from .lp import BlockLP, Maximize, Proportional, Scalar, Slot
 
@@ -126,6 +127,7 @@ def _recognize(model: BlockLP):
     parent_constraints = set()
 
     for row_index, constraint in enumerate(model.constraints):
+        check_formula_compile_time()
         if not constraint.name.startswith('parent_feasibility['):
             continue
         if constraint.lower is None or constraint.upper is None:
@@ -173,6 +175,7 @@ def _recognize(model: BlockLP):
     # All remaining rows must be monotone upper-capacity rows.  This guarantees
     # that fixing each target at its proportional floor is feasibility-optimal.
     for row_index, constraint in enumerate(model.constraints):
+        check_formula_compile_time()
         if row_index in parent_constraints:
             continue
         if constraint.lower is not None or constraint.upper is None:
@@ -185,11 +188,13 @@ def _recognize(model: BlockLP):
 
     parents: dict[str, _Parent] = {}
     for parent_name, (children, remaining) in parent_rows.items():
+        check_formula_compile_time()
         fixed_coefficients: dict[int, Scalar] = {}
         choice_rows = []
         route_children: dict[int, tuple[str, ...]] = {}
 
         for row_index, constraint in enumerate(model.constraints):
+            check_formula_compile_time()
             if row_index in parent_constraints:
                 continue
             child_coefficients = [constraint.coefficients.get(child, 0.0) for child in children]
@@ -284,6 +289,7 @@ def compile_parent_group_program(model: BlockLP) -> ScalarFormulaProgram:
     ``FormulaUnsupported`` is raised when the block does not match the exact
     structure described in the module docstring.
     """
+    check_formula_compile_time()
     targets, parents, components, parent_constraints, pair_by_row = _recognize(model)
     target_set = set(targets)
 
@@ -416,6 +422,7 @@ def compile_parent_group_program(model: BlockLP) -> ScalarFormulaProgram:
     # identical coefficients in these rows, their split disappears and the
     # parent demand contributes directly.
     for row_index, constraint in enumerate(model.constraints):
+        check_formula_compile_time()
         if row_index in parent_constraints or row_index in route_rows:
             continue
         intercept_code, slope_code = fixed_row_terms(row_index)
@@ -427,6 +434,7 @@ def compile_parent_group_program(model: BlockLP) -> ScalarFormulaProgram:
     # and B, with per-route child upper limits.  The four conditions below are
     # the exact projection of those split variables.
     for component_index, component in enumerate(components):
+        check_formula_compile_time()
         row_a, row_b = component.rows
         constraint_a = model.constraints[row_a]
         constraint_b = model.constraints[row_b]
@@ -507,6 +515,7 @@ def compile_parent_group_program(model: BlockLP) -> ScalarFormulaProgram:
         + sum(1 for i in range(len(model.constraints)) if i not in parent_constraints and i not in route_rows)
         + 3 * len(components)
     )
+    check_formula_compile_time()
     return ScalarFormulaProgram(
         source=source,
         maximum_intermediate_rows=formula_rows,

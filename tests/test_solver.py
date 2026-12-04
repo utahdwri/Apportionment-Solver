@@ -486,28 +486,67 @@ class B_Reservoirs(unittest.TestCase):
         """Test equal priority apportionments when the storage right also has
         an equal priority.
 
-        For this case there is 4 cfs of gain above the reservoir.
-        There is another 8 cfs of gain below the reservoir.
 
-        There are multiple solutions to this problem!!
+        [A] --(0)--> [B] --(6)-------------> [C] --(0)--> [D]       x1  P1      2   B>1
+                     [ ]                     [ ]                    x2  P1      4   C>2
+                     [ ] --(1)--> [Div1]     [ ] --(7)--> [Div2]    x3  P1      6   C>3
+                     [ ]                     [ ]                    x4  P1     20   B>S
+                     [ ]<--(-3)--> [Stor]    [ ] --(7)--> [Div3]    x5  P9900       S>B>C>3
+                                                                    x6  P9901       S>B>C>2
 
-                New Solution   Old Solution
-                ------------   ------------
-        TRXN_1      1               1
-        TRXN_2      4               3.2
-        TRXN_3      6               4.8
-        TRXN_4      1               3
-        TRXN_5      1               2.2     (Storage delivery)
-        TRXN_6      3               3.8     (Storage delivery)
+        P1 solve: x1, x2, x3, x4 at ratio 2:4:6:20
 
-        If our convention is to prefer the solution that minimizes the absolute
-        value of the positive and negative transaction components on the flow
-        to the reservoir, we would take Solution A. (I think this is reasonable
-        for an on-stream reservoir operator to bear the cost of ambiguity that
-        results from the on-stream reservoir; they could measure reservoir
-        inflows & outflow seperately if they prefer. So I think a convention
-        that results in smaller reservoir inflows and deliveries is better than
-        one that results in smaller NF allocations traditional diverters.)
+            x1 <= 1                     [meas to Div1]
+            x4 - x5 - x6 <= -3          [meas to stor]
+            x2 <= 4                     [wr limit]
+            x3 <= 6                     [wr limit]
+            x1 + x4 <= 4                [nf at B]
+            x1 + x2 + x3 + x4 <= 14     [nf at C]
+
+
+            First pass
+
+                x4 = 1
+
+            2nd pass - x1, x2, x3 at ratio 2:4:6
+
+            ( 2/12)x <= 1               ** this limits x <= 6
+            ( 4/12)x <= 4
+            ( 6/12)x <= 6
+            ( 2/12)x <= 4
+            x <= 14
+
+            x1 = 1
+            x2 = 2
+            x3 = 3
+
+            continue, now with only x2, x3 at ratio 4:6
+
+            x2 <= 4                     [meas to Div2]
+            x3 <= 6                     [meas to Div3]
+            x2 + x3 <= 14-1             [nf at C]
+
+            (4/10)x <= 4
+            (6/10)x <= 6                ** this limits x <= 10
+            x <= 13
+
+            x2 = 4
+            x3 = 6
+
+        P9900 solve: x5
+
+            x5 + x6 >= 3
+            (x3=6) + x5 <= 7
+
+            x5 = 1
+
+        P9901 solve: x6
+
+            x6 >= 3-1
+            (x2=4) + x6 <= 7
+
+            x6 = 3
+
         """
         input = self.reservoir_problem_input(stor_chg=-4, stor_loss=1, Q_AB=0, Q_DIV1=1, Q_BC=6, Q_DIV2=7, Q_DIV3=7, Q_CD=0)
         input.txns.extend([
@@ -835,18 +874,6 @@ class B_Reservoirs(unittest.TestCase):
         )
         solve(problem, check_expected_values=True)
 
-    @unittest.skip("not implemented")
-    def test_storage_spill_not_used_to_reduce_storage_deliveries(self):
-        """
-        If a reservoir makes a release that does not satisfy any trxn demand,
-        this spill should be made available as additional natural flow.
-
-        Does this mean a trxns set during the 1st pass could be reduced? Reducing
-        a storage delivery transactions seems problematic...
-
-        Or can we keep the existing trxns fixed as is? (This would be easier...)
-        """
-        raise NotImplementedError()
 
     def test_chain_of_reservoirs(self):
         """
@@ -1264,77 +1291,6 @@ class D_PrioritySeries(unittest.TestCase):
 
         results = solve(input, check_expected_values=True)
 
-
-    @unittest.skip("I don't agree with these test results any more. 7/22/2026")
-    def test_4(self):
-        """
-        Same as previous, but now with a much smaller limit on diversions into the reservoir.
-        """
-        input = SolverInput(
-            beg_date='2000-01-02',
-            end_date='2000-01-02',
-            accounting_graph=AccountingGraph(
-                zones=[
-                    Zone(id="UPPER", type=ZoneTypes.STREAM),
-                    Zone(id="LOWER", type=ZoneTypes.STREAM),
-                    Zone(id="RESV", type=ZoneTypes.STORAGE, storage_meas_ids=["dS"]),
-                    Zone(id="A", type=ZoneTypes.USE),
-                    Zone(id="B", type=ZoneTypes.USE),
-                    Zone(id="C", type=ZoneTypes.USE),
-                    Zone(id="SYS", type=ZoneTypes.SYSTEM_GAIN_LOSS),
-                ],
-                interzone_flows=[
-                    InterzoneFlow(id="UPPER>LOWER", from_zone="UPPER", to_zone="LOWER", flow_measurements=[FlowMeasurement(measurement_id="UPPER>LOWER")]),
-                    InterzoneFlow(id="UPPER>RESV", from_zone="UPPER", to_zone="RESV", bidirectional=True),
-                    InterzoneFlow(id=">A", from_zone="LOWER", to_zone="A", flow_measurements=[FlowMeasurement(measurement_id="A")]),
-                    InterzoneFlow(id=">B", from_zone="LOWER", to_zone="B", flow_measurements=[FlowMeasurement(measurement_id="B")]),
-                    InterzoneFlow(id=">C", from_zone="LOWER", to_zone="C", flow_measurements=[FlowMeasurement(measurement_id="C")]),
-                    InterzoneFlow(id="Flow1", from_zone="SYS", to_zone="UPPER", flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE, bidirectional=True),
-                    InterzoneFlow(id="Flow3", from_zone="SYS", to_zone="LOWER", flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE, bidirectional=True),
-                ]
-            ),
-            measurements=MeasurementCollection(beg_date='2000-01-01', end_date='2000-01-02',series=[
-                 MeasurementSeries(id='UPPER>LOWER', values=[0,2]),
-                 MeasurementSeries(id='dS', values=[0,3]),
-                 MeasurementSeries(id='A', values=[0,2]),
-                 MeasurementSeries(id='B', values=[0,8]),
-                 MeasurementSeries(id='C', values=[0,5]),
-            ]),
-            txns=[
-                TrxnGroup(
-                    id='TRXN_2',
-                    wrnum=None,
-                    priority=1,
-                    upper_limit=4,
-                    children_trxns=[
-                        PathTrxn(id='TRXN_20', priority=10, upper_limit=None, path=[TrxnPathItem(flow_id='>A', expected_values=[2])]),
-                        PathTrxn(id='TRXN_21', priority=11, upper_limit=None, path=[TrxnPathItem(flow_id='UPPER>LOWER', factor=-1), TrxnPathItem(flow_id='UPPER>RESV', expected_values=[0.22222222222222222 + 2.7777777777777777 * 2/6.5])])
-                    ]
-                ),
-                TrxnGroup(
-                    id='TRXN_3',
-                    wrnum=None,
-                    priority=1,
-                    upper_limit=8,
-                    children_trxns=[
-                        PathTrxn(id='TRXN_30', priority=10, upper_limit=None, path=[TrxnPathItem(flow_id='>B', expected_values=[8])]),
-                        PathTrxn(id='TRXN_31', priority=11, upper_limit=None, path=[TrxnPathItem(flow_id='UPPER>LOWER', factor=-1), TrxnPathItem(flow_id='UPPER>RESV', expected_values=[0])])
-                    ]
-                ),
-                TrxnGroup(
-                    id='TRXN_4',
-                    wrnum=None,
-                    priority=1,
-                    upper_limit=9,
-                    children_trxns=[
-                        PathTrxn(id='TRXN_40', priority=10, upper_limit=None, path=[TrxnPathItem(flow_id='>C', expected_values=[5])]),
-                        PathTrxn(id='TRXN_41', priority=11, upper_limit=None, path=[TrxnPathItem(flow_id='UPPER>LOWER', factor=-1), TrxnPathItem(flow_id='UPPER>RESV', expected_values=[0 + 2.777777 * 4.5/6.5])])
-                    ]
-                )
-            ]
-        )
-
-        results = solve(input, check_expected_values=True)
 
 
     def test_Leahs_3_reach_problem(self):
@@ -1882,207 +1838,6 @@ class I_TimeLags(unittest.TestCase):
         with self.assertRaisesRegex(UnsupportedBlockInput, "Fractional-day lags"):
             solve(input)
 
-    @unittest.skip('Fractional-day allocation is not supported yet')
-    def test_apportionments_with_fraction_day_lags(self):
-        """
-        Similar to previous but with trxn apportionments
-        """
-        input = SolverInput(
-            beg_date='2000-01-05',
-            end_date='2000-01-05',
-            accounting_graph=AccountingGraph(
-                zones=[
-                    Zone(id="REACH-A", type=ZoneTypes.STREAM),
-                    Zone(id="SYS", type=ZoneTypes.SYSTEM_GAIN_LOSS),
-                    Zone(id="DIV-1", type=ZoneTypes.USE),
-                    Zone(id="DIV-2", type=ZoneTypes.USE),
-                    Zone(id="DIV-3", type=ZoneTypes.USE),
-                    Zone(id="REACH-B", type=ZoneTypes.STREAM),
-                    Zone(id="REACH-C", type=ZoneTypes.STREAM),
-                ],
-                interzone_flows=[
-                    InterzoneFlow(id="A>1", from_zone="REACH-A", to_zone="DIV-1", lag_from_zone=1.8, flow_measurements=[FlowMeasurement(measurement_id="A>1")]),
-                    InterzoneFlow(id="A>2", from_zone="REACH-A", to_zone="DIV-2", lag_from_zone=1.2, flow_measurements=[FlowMeasurement(measurement_id="A>2")]),
-                    InterzoneFlow(id="A>B", from_zone="REACH-A", to_zone="REACH-B", lag_to_zone=1, flow_measurements=[FlowMeasurement(measurement_id="A>B")]),
-                    InterzoneFlow(id="B>3", from_zone="REACH-B", to_zone="DIV-3", lag_from_zone=0, flow_measurements=[FlowMeasurement(measurement_id="B>3")]),
-                    InterzoneFlow(id="B>C", from_zone="REACH-B", to_zone="REACH-C", lag_to_zone=0, flow_measurements=[FlowMeasurement(measurement_id="B>C")]),
-                    InterzoneFlow(id="SYS>REACH-A", from_zone="SYS", to_zone="REACH-A", flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE, bidirectional=True),
-                    InterzoneFlow(id="SYS>REACH-B", from_zone="SYS", to_zone="REACH-B", flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE, bidirectional=True),
-                ]
-            ),
-            measurements=MeasurementCollection(beg_date='2000-01-01', end_date='2000-01-05',series=[
-                MeasurementSeries(id="A>1", values=[ 0,  1,  2,  3,  4]), # takes 2.8 days
-                MeasurementSeries(id="A>2", values=[ 0,  2,  5,  4,  5]), # takes 2.2 day
-                MeasurementSeries(id="A>B", values=[10, 10, 10, 10, 10]), # same day impact
-                MeasurementSeries(id="B>3", values=[10, 10, 10, 10, 10]), # same day impact
-                MeasurementSeries(id="B>C", values=[ 0,  0,  0,  0,  0]), # same day impact
-            ]),
-            txns=[
-                PathTrxn(id='02-1', priority=1, upper_limit=10, path=[
-                    TrxnPathItem(flow_id='A>1', factor=1, expected_values=[2,  3,  4]),
-                ]),
-                PathTrxn(id='02-2', priority=2, upper_limit=10, path=[
-                    TrxnPathItem(flow_id='A>2', factor=1, expected_values=[ 5,  4,  5]),
-                ]),
-                PathTrxn(id='02-3', priority=3, upper_limit=10, path=[
-                    TrxnPathItem(flow_id='A>B', factor=1, expected_values=[10,10,10]),
-                    TrxnPathItem(flow_id='B>3', factor=1, expected_values=[10,10,10]),
-                ]),
-
-            ]
-        )
-        results = solve(input, check_expected_values=False)
-        results.print_apportionments(txn_id='02-1')
-
-        self.assertAlmostEqual(1, results.get_result_value(date='2000-01-02', trxn_id='02-1', flow_id='A>1')[0].value, delta=1e-4)
-
-    @unittest.skip('Fractional-day allocation is not supported yet')
-    def test_single_transaction_across_different_fractional_lags(self):
-        """
-        A single physical transaction traverses two consecutive flows.
-
-        The real-world transaction series is identical on both flows:
-
-            Jan 1     0
-            Jan 2    10
-            Jan 3    20
-            Jan 4    30
-            Jan 5    20
-            Jan 6     0
-
-        But the two flows have different fractional time offsets:
-
-            UP>MID  = 0.8 day
-            MID>USE = 0.2 day
-
-        Therefore their values in lagged LP-time are NOT equal.
-
-        For example, on Jan 2:
-
-            UP>MID:
-                0.2 * 10 + 0.8 * 0 = 2
-
-            MID>USE:
-                0.8 * 10 + 0.2 * 0 = 8
-
-        After solving and unlagging, however, both path legs should recover
-        the same real-world transaction series.
-
-        This is intended as a regression test for transaction continuity
-        across path legs having different fractional lags.
-        """
-
-        actual = {
-            "2000-01-01": 0.0,
-            "2000-01-02": 10.0,
-            "2000-01-03": 20.0,
-            "2000-01-04": 30.0,
-            "2000-01-05": 20.0,
-            "2000-01-06": 0.0,
-        }
-
-        input = SolverInput(
-            beg_date="2000-01-01",
-            end_date="2000-01-06",
-
-            accounting_graph=AccountingGraph(
-                zones=[
-                    Zone(
-                        id="UPSTREAM",
-                        type=ZoneTypes.IMPORT,
-                    ),
-                    Zone(
-                        id="MID",
-                        type=ZoneTypes.STREAM,
-                    ),
-                    Zone(
-                        id="USE",
-                        type=ZoneTypes.USE,
-                    ),
-                ],
-
-                interzone_flows=[
-                    #
-                    # With MID as the common time reference:
-                    #
-                    #     UP>MID  gets absolute lag 0.8
-                    #     MID>USE gets absolute lag 0.2
-                    #
-                    InterzoneFlow(
-                        id="UP>MID",
-                        from_zone="UPSTREAM",
-                        to_zone="MID",
-                        lag_to_zone=0,
-                        flow_measurements=[
-                            FlowMeasurement(
-                                measurement_id="UP>MID",
-                            )
-                        ],
-                    ),
-
-                    InterzoneFlow(
-                        id="MID>USE",
-                        from_zone="MID",
-                        to_zone="USE",
-                        lag_from_zone=0.5,
-                        flow_measurements=[
-                            FlowMeasurement(
-                                measurement_id="MID>USE",
-                            )
-                        ],
-                    ),
-                ],
-            ),
-
-            measurements=MeasurementCollection(
-                beg_date="2000-01-01",
-                end_date="2000-01-06",
-                series=[
-                    #
-                    # These are REAL-WORLD measurements.
-                    #
-                    # Since there is no loss, the same physical transaction
-                    # appears on both flows.
-                    #
-                    MeasurementSeries(
-                        id="UP>MID",
-                        values=[0,10,20,30,20,0],
-                    ),
-                    MeasurementSeries(
-                        id="MID>USE",
-                        values=[0,10,20,30,20,0],
-                    ),
-                ],
-            ),
-
-            txns=[
-                PathTrxn(
-                    id="TRXN",
-                    priority=1,
-                    upper_limit=None,
-                    path=[
-                        TrxnPathItem(
-                            flow_id="UP>MID",
-                        ),
-                        TrxnPathItem(
-                            flow_id="MID>USE",
-                        ),
-                    ],
-                ),
-            ],
-        )
-
-        results = solve(
-            input,
-            check_expected_values=False,
-        )
-
-        results.print_apportionments(
-            txn_id="TRXN",
-        )
-
-        raise NotImplemented()
-
 
 class J_Losses(unittest.TestCase):
 
@@ -2261,77 +2016,6 @@ class K_Accounting_Graph_Details(unittest.TestCase):
 
         for result in results.get_result_value(flow_id="A>DIV"):
             self.assertEqual(result.value, 20, 'Solver did not include the to-zone loss in the residual flow calculation!')
-
-
-
-
-
-
-
-    @unittest.skip('tests not complete yet')
-    def test_fraction_div_loss(self):
-        """Suppose we have a interzone-flow that we know looses 50% of it's
-        flow. We want every apportionment traversing this interzone-flow to
-        also loose 50% of its value.
-
-        BUT LOSSES DON'T HAPPEN ALONG FLOWS, THEY HAPPEN AT ZONES!
-
-        So suppose we have a zone, and we set up an out-flow (d)
-        to have 50% flow of an in-flow (x).
-        - Can we instruct the solver to do this calculation? --> One of the flows must be unknown.
-        - Can we instruct the solver to calculate a 50% allocation along (d) for all paths traversing (x)?
-
-        e.g.
-        Measured ET (d)
-        Unmeas Div  (x) = calc from (d = 0.5x) or (d = 0.5*inflows)
-        Unmeas Loss (l) = residual
-
-        Perhaps one way we can set this up is to say either:
-        - x has a to-zone-loss of 50%, or (I think I prefer this)
-        - d has a from-zone-loss of 50%.
-
-        Expanding on this, if both x and d are measured, can we get the
-        solver to calculate 50% reduced apportionments for path-components
-        traversing d as compared to the same path traversing x? (Like what the depletion solver is doing right now)
-
-        Can we extend the natural flow concept to say that the 'effective precip' or
-        'non-irrigated condition' component of d is accounted for as natural flow?
-
-        """
-
-        raise NotImplemented
-
-    @unittest.skip('tests not complete yet')
-    def test_fraction_stream_loss(self):
-        """
-        Suppose a reach of our stream looses 50% of its flow. (So a delivery of
-        16 cfs through the reach will only yield 8 cfs at the end.)
-        How do we configure the solver to do this accounting?
-
-        Q1, Upstream gage
-        x, loss computed from fraction
-        y, gain/loss computed from flow balance
-        Q2, Downstream gage
-
-        Assuming there are no diversions or other inflows & outflows to the
-        zone, the equations are either:
-
-            x = 0.5*Q1
-            y = Q2 + x - Q1
-
-        Or:
-            x = 0.5*(Q1 + y)
-            y = Q2 + x - Q1
-
-        For the first case, we can represent this as:
-        Q1 has a to-zone-loss of 0.5
-
-        For the 2nd case, we can represent this as:
-        Q2 has a from-zone-loss of 0.5
-
-        """
-
-        raise NotImplemented
 
 
     def test_upstream_natural_flows(self):
@@ -2781,40 +2465,6 @@ class SpillPriorityTests(unittest.TestCase):
             ],
         )
 
-    def test_spill_can_displace_junior_at_shared_diversion(self):
-        """Apply seniority to the final awards after accounting for spill.
-
-        [STOR]
-         |                                    TRXN_A: A>C>USER, priority 1, 10cfs
-         10                                   TRXN_B: B>C>USER, priority 2, 10cfs
-         v
-        [A] --10--> [ ] --10--> [USER]
-                    [C]
-        [B] --10--> [ ] --10--> [OTHER]
-
-        Each branch carries 10 cfs to C. All flow in branch A is storage spill.
-        Branch B gains 10 cfs of natural flow. C's two measured diversions
-        account for the full 20 cfs, so C has no additional gain. Both
-        transactions compete for the same 10 cfs diversion to USER.
-
-        The first pass gives B all 10 cfs because A has zero natural flow
-        before spill is credited. Once the 10 cfs of spill is eligible for A,
-        moving the full award from junior B to senior A satisfies the same
-        measurements and limits. The residual 10 cfs still goes to OTHER.
-        """
-        problem = self._spill_priority_input(priority_b=2, expected_a=10, expected_b=0)
-        solve(problem, check_expected_values=True)
-
-    def test_spill_can_rebalance_equal_priority_at_shared_diversion(self):
-        """Apply proportional sharing to final awards after accounting for spill.
-
-        With tied priorities and identical 10 cfs limits, A and B have equal
-        sharing weights. Once the spill credit is included, each can supply
-        at least 5 cfs. Splitting USER's diversion 5/5 raises the smaller
-        award per unit of weight while preserving all measured flows.
-        """
-        problem = self._spill_priority_input(priority_b=1, expected_a=5, expected_b=5)
-        solve(problem, check_expected_values=True)
 
 
     def _problem(self, *, priority_b, expected_a, expected_b):
@@ -3018,6 +2668,8 @@ class CounterflowPriorityTests(unittest.TestCase):
             diversion_priority=2, group_fill=True, expected_fill=10,
         )
         solve(problem, check_expected_values=True)
+
+
 
 
 if __name__ == "__main__":

@@ -28,7 +28,10 @@ guard lets the surrounding kernel use its exact LP fallback.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from time import monotonic
 
 from .lp import BlockLP, Slot
 
@@ -57,6 +60,31 @@ class FormulaGuardFailed(RuntimeError):
 
 class FormulaEvaluationError(RuntimeError):
     pass
+
+
+_compile_deadline = ContextVar("formula_compile_deadline", default=None)
+
+
+@contextmanager
+def formula_compile_time_limit(seconds: float | None):
+    """Share one wall-clock deadline across the attempts for a single block."""
+    deadline = None if seconds is None else monotonic() + seconds
+    token = _compile_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _compile_deadline.reset(token)
+
+
+def check_formula_compile_time() -> None:
+    deadline = _compile_deadline.get()
+    if deadline is not None and monotonic() >= deadline:
+        raise FormulaTooLarge("Symbolic formula compilation exceeded its time limit")
+
+
+def _expression_sort_key(expression):
+    check_formula_compile_time()
+    return repr(expression)
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +195,7 @@ def add_expr(*expressions: Expr) -> Expr:
         return ZERO_EXPR
     if len(terms) == 1:
         return terms[0]
-    return AddExpr(tuple(sorted(terms, key=repr)))
+    return AddExpr(tuple(sorted(terms, key=_expression_sort_key)))
 
 
 def mul_expr(*expressions: Expr) -> Expr:
@@ -186,7 +214,7 @@ def mul_expr(*expressions: Expr) -> Expr:
             factors.append(expr)
     if numeric == 0.0:
         return ZERO_EXPR
-    factors = sorted(factors, key=repr)
+    factors = sorted(factors, key=_expression_sort_key)
     if not factors:
         return Constant(float(numeric))
     if numeric != 1.0:
@@ -226,7 +254,7 @@ def min_expr(*expressions: Expr) -> Expr:
             terms.extend(expr.terms)
         else:
             terms.append(expr)
-    unique = tuple(sorted(set(terms), key=repr))
+    unique = tuple(sorted(set(terms), key=_expression_sort_key))
     if not unique:
         raise ValueError("min_expr requires at least one term")
     if len(unique) == 1:
@@ -241,7 +269,7 @@ def max_expr(*expressions: Expr) -> Expr:
             terms.extend(expr.terms)
         else:
             terms.append(expr)
-    unique = tuple(sorted(set(terms), key=repr))
+    unique = tuple(sorted(set(terms), key=_expression_sort_key))
     if not unique:
         raise ValueError("max_expr requires at least one term")
     if len(unique) == 1:
@@ -365,6 +393,7 @@ def _add_scaled_dicts(
 
 
 def _combine_rows(a: _Row, fa: Expr, b: _Row, fb: Expr, eliminated: str) -> _Row:
+    check_formula_compile_time()
     return _Row(
         coefficients=_add_scaled_dicts(
             a.coefficients, fa, b.coefficients, fb, eliminated=eliminated,
@@ -421,7 +450,7 @@ def _normalize_row(row: _Row, context: _ProjectionContext) -> _Row:
     if not candidates:
         return row
 
-    pivot = min(candidates, key=repr)
+    pivot = min(candidates, key=_expression_sort_key)
     denominator = pivot if _sign_class(pivot) == 'positive' else neg_expr(pivot)
     context.positive_guards.add(denominator)
     return _divide_row(row, denominator)
@@ -437,6 +466,7 @@ def _row_key(row: _Row):
 def _merge_rows(rows: list[_Row], context: _ProjectionContext) -> list[_Row]:
     grouped: dict[tuple, tuple[_Row, list[Expr]]] = {}
     for raw in rows:
+        check_formula_compile_time()
         row = _normalize_row(raw, context)
         key = _row_key(row)
         entry = grouped.get(key)
@@ -506,6 +536,7 @@ def _split_coefficients(coefficients, easy_targets):
 def _collect_coefficient_guards(model: BlockLP) -> tuple[tuple[int, str, int], ...]:
     guards = {}
     for constraint in model.constraints:
+        check_formula_compile_time()
         for scalar in constraint.coefficients.values():
             if not isinstance(scalar, Slot):
                 continue
@@ -552,6 +583,7 @@ def _initial_system(
     target_set = set(targets)
     signatures: dict[tuple, list[str]] = {}
     for name, variable in model.variables.items():
+        check_formula_compile_time()
         if name in easy_targets:
             continue
         if not _literal_zero_scalar(variable.lower):
@@ -734,19 +766,21 @@ def _classify_rows_for_variable(rows: list[_Row], name: str):
     negative = []
     zero = []
     for row in rows:
-        coefficient = row.coefficients.get(name, ZERO_EXPR)
+        if name not in row.coefficients:
+            zero.append(row)
+            continue
+        check_formula_compile_time()
+        coefficient = row.coefficients[name]
         classification = _sign_class(coefficient)
         if classification == 'positive':
             positive.append((row, coefficient))
         elif classification == 'negative':
             negative.append((row, coefficient))
         elif classification == 'zero':
-            if name in row.coefficients:
-                row = _Row(
-                    {key: value for key, value in row.coefficients.items() if key != name},
-                    dict(row.factor_coefficients), row.rhs,
-                )
-            zero.append(row)
+            zero.append(_Row(
+                {key: value for key, value in row.coefficients.items() if key != name},
+                dict(row.factor_coefficients), row.rhs,
+            ))
         else:
             raise FormulaUnsupported(
                 f"Projected coefficient of {name!r} can change sign at runtime: {coefficient!r}"
@@ -762,6 +796,7 @@ def compile_scalar_program(
     max_variables: int | None = None,
 ):
     """Compile a symbolic target-only scalar formula during ``compile()``."""
+    check_formula_compile_time()
     guards = _collect_coefficient_guards(model)
     context = _ProjectionContext(set())
     rows, equalities, remaining = _initial_system(model, targets, context)
@@ -778,6 +813,7 @@ def compile_scalar_program(
     maximum_rows = len(rows) + len(equalities)
 
     while remaining:
+        check_formula_compile_time()
         # Reservation/group equalities normally have constant +/-1 pivots.
         equality_choices = []
         for name in remaining:
@@ -803,6 +839,7 @@ def compile_scalar_program(
         choices = []
         classified = {}
         for name in remaining:
+            check_formula_compile_time()
             positive, negative, zero = _classify_rows_for_variable(rows, name)
             # If a one-sided coefficient can become zero and there is no
             # opposite-sign row, zero-regime projection would need a branch.
@@ -829,6 +866,10 @@ def compile_scalar_program(
 
         projected = list(zero_rows)
         if positive_rows and negative_rows:
+            if len(projected) + len(positive_rows) * len(negative_rows) > max_rows * 4:
+                raise FormulaTooLarge(
+                    f"Formula projection exceeded row budget while eliminating {name!r}"
+                )
             for positive, a_positive in positive_rows:
                 for negative, a_negative in negative_rows:
                     # (-a_negative) and a_positive are nonnegative symbolic
@@ -839,10 +880,6 @@ def compile_scalar_program(
                         negative, a_positive,
                         name,
                     ))
-                    if len(projected) > max_rows * 4:
-                        raise FormulaTooLarge(
-                            f"Formula projection exceeded row budget while eliminating {name!r}"
-                        )
         # With no opposite-sign rows the one-sided rows impose no condition on
         # the remaining variables (the eliminated variable can move freely in
         # the needed direction).  The zero rows are retained above.
@@ -868,8 +905,9 @@ def compile_scalar_program(
     rows = _merge_rows(rows, context)
 
     source = _compile_python_source(
-        rows, guards, tuple(sorted(context.positive_guards, key=repr))
+        rows, guards, tuple(sorted(context.positive_guards, key=_expression_sort_key))
     )
+    check_formula_compile_time()
     return ScalarFormulaProgram(
         source=source,
         maximum_intermediate_rows=maximum_rows,
@@ -915,6 +953,7 @@ class ScalarFormulaProgram:
     guards: tuple[tuple[int, str, int], ...]
 
 def _walk_expr(expr: Expr, seen: set[Expr], slots: dict[int, SlotExpr], factors: set[str]):
+    check_formula_compile_time()
     if expr in seen:
         return
     seen.add(expr)
@@ -990,6 +1029,7 @@ def _compile_python_source(rows: list[_Row], guards, positive_guards=()) -> str:
 
     def ref(expr: Expr) -> str:
         nonlocal temp_index
+        check_formula_compile_time()
         if isinstance(expr, Constant):
             return repr(float(expr.value))
         if isinstance(expr, SlotExpr):
