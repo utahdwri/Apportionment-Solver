@@ -1,11 +1,11 @@
 from dataclasses import dataclass
 from math import isfinite
 
-from .formula import formula_compile_time_limit
+from .function_blocks import SimplifyOptions, SlotSign, simplify
 from .models import PathTrxn, TrxnGroup, ZoneTypes
 from .lp import (
     CompiledKernel, DirectCalculationKernel, LPKernel,
-    ProportionalCalculationKernel, ScalarFormulaKernel,
+    ProportionalCalculationKernel, ExpressionKernel,
 )
 from .lp import BlockLP, Constraint, Maximize, Proportional, Slot, Variable
 from .state import CheckedInput, RuntimeSlots
@@ -190,63 +190,21 @@ def _counterflow_normalize_flows(block, checked) -> tuple[str, ...]:
 
 
 
-def compile_block(model: BlockLP, options: CompileOptions):
-    """Select the least general kernel that exactly represents this block."""
 
+def compile_block(model: BlockLP, options: CompileOptions):
+    """Select a direct calculation, a reduced expression, or the original LP."""
     if options.compile_to_formulas:
         for compiler in (try_compile_direct_calculation, try_compile_proportional_calculation):
             operation = compiler(model)
             if operation is not None:
                 return operation
-
-        # Parent-priority group feasibility has a compact exact projection when
-        # each parent chooses between two shared routes.  Compile that pattern
-        # directly instead of asking generic Fourier-Motzkin elimination to
-        # enumerate every possible child split.
-        with formula_compile_time_limit(options.formula_compile_timeout_seconds):
-            operation = try_compile_parent_group_formula(model)
-            if operation is not None:
-                return operation
-
-            operation = try_compile_scalar_formula(
-                model,
-                max_rows=options.max_rows,
-                max_variables=options.max_formula_variables,
-            )
-            if operation is not None:
-                return operation
-
+        operation = try_compile_expression(model, options)
+        if operation is not None:
+            return operation
     return LPKernel(model)
 
 
-def try_compile_parent_group_formula(lp_model):
-    """Compile recognized two-route parent feasibility to a scalar formula."""
-    from .formula import FormulaTooLarge, FormulaUnsupported
-    from .group_formula import compile_parent_group_program
 
-    targets = set(lp_model.updates)
-    if not targets:
-        return None
-    if isinstance(lp_model.rule, Proportional):
-        if set(lp_model.rule.reference_cfs) != targets:
-            return None
-    elif isinstance(lp_model.rule, Maximize):
-        if set(lp_model.rule.coefficients) != targets:
-            return None
-    else:
-        return None
-
-    try:
-        program = compile_parent_group_program(lp_model)
-    except (FormulaTooLarge, FormulaUnsupported, ValueError, ArithmeticError, OverflowError):
-        return None
-
-    return ScalarFormulaKernel(
-        lp_model,
-        program.source,
-        maximum_intermediate_rows=program.maximum_intermediate_rows,
-        final_formula_rows=program.final_rows,
-    )
 
 
 def _priority_blocks(transactions) -> list[PriorityBlock]:
@@ -861,7 +819,7 @@ def build_block_lp(
     return BlockLP(variables, constraints, rule, updates)
 
 
-def try_compile_direct_calculation(lp_model):
+def try_compile_direct_calculation(lp_model: BlockLP) -> DirectCalculationKernel | None:
     """Compile an exact one-variable maximization as a direct calculation.
 
     ``build_block_lp`` has already collapsed path-leg continuity into runtime
@@ -905,7 +863,7 @@ def try_compile_direct_calculation(lp_model):
     return DirectCalculationKernel(lp_model)
 
 
-def try_compile_proportional_calculation(lp_model):
+def try_compile_proportional_calculation(lp_model: BlockLP) -> ProportionalCalculationKernel | None:
     """Compile a monotone equal-priority block as analytical water filling.
 
     The proportional LP can be reduced exactly when all declared variables are
@@ -956,7 +914,7 @@ def try_compile_proportional_calculation(lp_model):
                 # not a monotone water-filling row.  Let the static symbolic
                 # formula compiler handle the coupled case instead of selecting
                 # this kernel and discovering the sign only during solve().
-                if coefficient.sign < 0:
+                if coefficient.sign == SlotSign.NONPOSITIVE:
                     return None
                 coefficient_slots.add(coefficient.index)
                 continue
@@ -979,57 +937,28 @@ def try_compile_proportional_calculation(lp_model):
     return ProportionalCalculationKernel(lp_model)
 
 
-def try_compile_scalar_formula(lp_model, *, max_rows=5000, max_variables=None):
-    """Compile a remaining scalar LP objective to static symbolic Python.
 
-    This stage permits reservation/counterflow witnesses, equalities, lower
-    bounds, mixed-sign rows, and runtime-varying loss/routing coefficients.
-    The coefficients are kept as symbolic Slot expressions during projection;
-    only their structural sign metadata is used.  No day is bound and no
-    runtime formula cache is created.
-
-    If symbolic sign analysis or the projection-size budget is insufficient,
-    return ``None`` and preserve the exact numerical LP fallback.
-    """
-    from .formula import FormulaTooLarge, FormulaUnsupported, compile_scalar_program
-
-    targets = set(lp_model.updates)
-    if not targets:
+def try_compile_expression(model: BlockLP, options: CompileOptions) -> ExpressionKernel | None:
+    """Reduce a coupled LP using the independently usable expression module."""
+    targets = set(model.updates)
+    if not targets or targets - set(model.variables):
         return None
-    if isinstance(lp_model.rule, Proportional):
-        if set(lp_model.rule.reference_cfs) != targets:
+    if isinstance(model.rule, Proportional):
+        if set(model.rule.reference_cfs) != targets:
             return None
-        ordered_targets = tuple(lp_model.rule.reference_cfs)
-    elif isinstance(lp_model.rule, Maximize):
-        if len(lp_model.rule.coefficients) != 1:
+    elif isinstance(model.rule, Maximize):
+        if len(model.rule.coefficients) != 1:
             return None
-        name, coefficient = next(iter(lp_model.rule.coefficients.items()))
-        if name not in targets or isinstance(coefficient, Slot):
+        name, coefficient = next(iter(model.rule.coefficients.items()))
+        if name not in targets or isinstance(coefficient, Slot) or float(coefficient) != 1.0:
             return None
-        coefficient = float(coefficient)
-        if not isfinite(coefficient) or coefficient <= 0:
-            return None
-        ordered_targets = (name,)
     else:
         return None
-
-    if set(lp_model.updates) - set(lp_model.variables):
+    expression = simplify(model, SimplifyOptions(
+        max_rows=options.max_rows,
+        max_variables=options.max_formula_variables,
+        timeout_seconds=options.formula_compile_timeout_seconds,
+    ))
+    if expression is model:
         return None
-
-    try:
-        program = compile_scalar_program(
-            lp_model,
-            ordered_targets,
-            max_rows=max_rows,
-            max_variables=max_variables,
-        )
-    except (FormulaTooLarge, FormulaUnsupported, ValueError, ArithmeticError, OverflowError):
-        return None
-
-    return ScalarFormulaKernel(
-        lp_model,
-        program.source,
-        maximum_intermediate_rows=program.maximum_intermediate_rows,
-        final_formula_rows=program.final_rows,
-    )
-
+    return ExpressionKernel(model, expression)

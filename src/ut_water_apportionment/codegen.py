@@ -11,25 +11,25 @@ from .settlement import (
 )
 from .state import CheckedInput, NFOperations, RuntimeSlots
 
-from .formula import (
-    PROJECTED_ROW_SOURCE, Constant, NONNEGATIVE, NONPOSITIVE,
+from .function_blocks import (
+    Constant, EmissionContext, EXPRESSION_HELPERS, SlotSign,
     possible_signs, scalar_expr,
 )
 from .lp import (
     DirectCalculationKernel,
     LPKernel,
     ProportionalCalculationKernel,
-    ScalarFormulaKernel,
+    ExpressionKernel,
 )
 from .lp import BlockLP, Maximize, Proportional, Slot, Scalar
 from .models import AccountingLimit, FlowComponentsTypes, NaturalFlowMode, PathTrxn, TrxnGroup, ZoneTypes
 
 
 TOL = 1e-7
+NONNEGATIVE = frozenset((0, 1))
+NONPOSITIVE = frozenset((-1, 0))
 
 _IDENTIFIER_RE = re.compile(r"[^0-9A-Za-z_]+")
-# Preserve quoted identifiers and comments when naming state slots.
-_STATE_INDEX_RE = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\#[^\n]*|\bstate\[(\d+)\]""")
 
 _PROPORTIONAL_SOURCE = """
 def _sum_in_order(values):
@@ -673,6 +673,7 @@ class PythonPlanEmitter:
         )
 
     def require_direct_input(self, value, allow_infinity=False, sign=0, tolerance=0.0):
+        sign = sign.value if isinstance(sign, SlotSign) else sign
         if not isinstance(value, Slot) or value.constant_value is not None:
             return
         key = (value, sign)
@@ -847,16 +848,6 @@ class PythonPlanEmitter:
             escaped = line.encode("unicode_escape").decode("ascii")
             self.emit("#" if not escaped else f"# {escaped}")
 
-    def rewrite_formula_source(self, source: str, function_name: str) -> str:
-        source = source.replace("def maximum(state, factors):", f"def {function_name}(state, factors):", 1)
-
-        def replace(match):
-            if match[1] is None:
-                return match[0]
-            index = int(match.group(1))
-            return f"state[{self.slot_names.get(index, str(index))}]"
-
-        return _STATE_INDEX_RE.sub(replace, source)
 
     def emit_lp_binding(self, model, name):
         self.needs_lp = True
@@ -1043,7 +1034,7 @@ class PythonPlanEmitter:
             for coefficient in constraint.coefficients.values():
                 if isinstance(coefficient, Slot) and coefficient.index not in seen_guard:
                     seen_guard.add(coefficient.index)
-                    if coefficient.sign == 0:
+                    if coefficient.sign == SlotSign.ANY:
                         guards.append(coefficient)
         if guards:
             self.emit_lp_execution(model, fallback_name)
@@ -1057,53 +1048,71 @@ class PythonPlanEmitter:
         self.emit(f"    return _allocate_proportionally(state, _references, {common_name}, {commit_name}, {blockers_name})")
         self.emit("")
 
-    def emit_scalar_formula(self, operation: ScalarFormulaKernel, function_name: str, fallback_name: str):
+    def emit_expression(self, operation: ExpressionKernel, function_name: str, fallback_name: str):
+        """Embed the expression's statements and own its runtime LP callback."""
         model = operation.model
+        self.emit_commented_lp(model)
         self.emit_lp_binding(model, fallback_name)
-        maximum_name = function_name + "_maximum_formula"
-        source = self.rewrite_formula_source(operation.formula_source, maximum_name)
-        self.emit(f"# Symbolically projected scalar formula for {list(model.updates)!r}")
-        for line in source.rstrip().splitlines():
-            self.emit(line)
+        maximum_name = function_name + "_maximum_expression"
+        context = EmissionContext(
+            temporary_prefix="_expression",
+            helper_names={"solve_lp": "_objective"},
+        )
+        value = context.reference(operation.expression)
+        self.expression_helpers.update(context.required_helpers - {"solve_lp"})
+        self.emit(f"def {maximum_name}(state, factors, calls):")
+        self.emit("    def _objective(bounds, rows, *, weights=None, proportions=None):")
+        self.emit("        # Bind the original model to preserve reservation tolerances.")
+        self.emit(f"        bounds, rows = {fallback_name}_rows(state)")
+        self.emit("        if proportions is not None and len(proportions) == 1:")
+        self.emit("            _name, _factor = next(iter(proportions.items()))")
+        self.emit("            if _factor == 1.0:")
+        self.emit("                weights, proportions = {_name: 1.0}, None")
+        self.emit("        calls[0] += 1")
+        self.emit("        solution = _solve_lp(bounds, rows, weights=weights, proportions=proportions)")
+        self.emit("        if proportions is not None:")
+        self.emit("            return float(solution[-1])")
+        self.emit("        return sum(weights.get(name, 0.0) * amount for name, amount in zip(bounds, solution))")
+        for line in context.lines:
+            self.emit("    " + line)
+        self.emit(f"    return {value}")
         self.emit("")
-
         scalar_name = function_name + "_scalar_maximum"
         self.emit(f"def {scalar_name}(state, factors):")
+        self.emit("    calls = [0]")
         self.emit("    try:")
-        self.emit(f"        return {maximum_name}(state, factors), 0")
-        self.emit("    except (FormulaGuardFailed, FormulaEvaluationError, ArithmeticError):")
+        self.emit(f"        return {maximum_name}(state, factors, calls), calls[0]")
+        self.emit("    except (ValueError, ArithmeticError):")
         self.emit("        pass")
         self.emit("    if len(factors) == 1 and next(iter(factors.values())) == 1.0:")
         self.emit("        _name = next(iter(factors))")
         self.emit(f"        _result = _solve_lp(*{fallback_name}_rows(state), weights={{_name: 1.0}})")
         self.emit(f"        _index = {dict(zip(model.variables, range(len(model.variables))))!r}[_name]")
-        self.emit("        return max(0.0, float(_result[_index])), 1")
+        self.emit("        return max(0.0, float(_result[_index])), calls[0] + 1")
         self.emit(f"    _result = _solve_lp(*{fallback_name}_rows(state), proportions=factors)")
-        self.emit("    return max(0.0, float(_result[-1])), 1")
+        self.emit("    return max(0.0, float(_result[-1])), calls[0] + 1")
         self.emit("")
-
         commit_name = self.emit_commit_function(model, function_name + "_commit")
         if isinstance(model.rule, Proportional):
             blockers_name = function_name + "_structural_blockers"
             self.emit(f"def {blockers_name}(state, active):")
             self.emit(f"    return _structural_blockers(*{fallback_name}_rows(state), active)")
             self.emit("")
-
         self.emit(f"def {function_name}(state):")
         if isinstance(model.rule, Maximize):
             name = next(iter(model.rule.coefficients))
-            safe = "_allocation"
-            self.emit(f"    {safe}, _calls = {scalar_name}(state, {{{name!r}: 1.0}})")
-            self.emit(f"    {commit_name}(state, {{{name!r}: {safe}}})")
+            self.emit(f"    _allocation, _calls = {scalar_name}(state, {{{name!r}: 1.0}})")
+            self.emit(f"    {commit_name}(state, {{{name!r}: _allocation}})")
             self.emit("    return _calls")
-            self.emit("")
-            return
-
-        targets = tuple(operation.targets)
-        refs = ", ".join(f"{name!r}: {self.scalar(model.rule.reference_cfs[name])}" for name in targets)
-        self.emit(f"    _references = {{{refs}}}")
-        self.emit(f"    return _allocate_proportionally(state, _references, {scalar_name}, {commit_name}, {blockers_name})")
+        else:
+            refs = ", ".join(f"{name!r}: {self.scalar(model.rule.reference_cfs[name])}" for name in operation.targets)
+            self.emit(f"    return _allocate_proportionally(state, {{{refs}}}, {scalar_name}, {commit_name}, {blockers_name})")
         self.emit("")
+
+    def emit_expression_helpers(self):
+        for name in sorted(self.expression_helpers):
+            self.emit(getsource(EXPRESSION_HELPERS[name]))
+            self.emit("")
 
     def _flow_tag(self, flow_id: str) -> str:
         return self.flow_tags[flow_id]
@@ -1730,8 +1739,8 @@ def _required_inflow(state, factor_slot, remaining):
             self.emit_direct(operation, function_name)
         elif isinstance(operation, ProportionalCalculationKernel):
             self.emit_proportional(operation, function_name, fallback_name)
-        elif isinstance(operation, ScalarFormulaKernel):
-            self.emit_scalar_formula(operation, function_name, fallback_name)
+        elif isinstance(operation, ExpressionKernel):
+            self.emit_expression(operation, function_name, fallback_name)
         elif isinstance(operation, LPKernel):
             self.emit_lp(operation, function_name)
         else:
@@ -1888,6 +1897,7 @@ def _required_inflow(state, factor_slot, remaining):
         return True
 
     def build(self, operations, replay) -> str:
+        self.expression_helpers = set()
         all_operations = tuple({id(op): op for op in (*operations, *replay)}.values())
         kernels = tuple(operation.kernel for operation in all_operations)
 
@@ -1903,10 +1913,6 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("")
         self.emit("class SolverError(RuntimeError):")
         self.emit("    pass")
-        self.emit("class FormulaGuardFailed(RuntimeError):")
-        self.emit("    pass")
-        self.emit("class FormulaEvaluationError(RuntimeError):")
-        self.emit("    pass")
         self.emit("")
 
         for slot in sorted(self.state_layout.slots.values(), key=lambda value: value.index):
@@ -1920,9 +1926,6 @@ def _required_inflow(state, factor_slot, remaining):
 
         if kernels:
             self.emit(_DIRECT_SOURCE)
-            self.emit("")
-        if any(isinstance(operation, ScalarFormulaKernel) for operation in kernels):
-            self.emit(PROJECTED_ROW_SOURCE.strip())
             self.emit("")
         if any(isinstance(operation.model.rule, Proportional) for operation in kernels):
             self.emit(_PROPORTIONAL_SOURCE)
@@ -1990,6 +1993,7 @@ def _required_inflow(state, factor_slot, remaining):
                 self.emit("    return lp_solves")
                 self.emit("")
 
+        self.emit_expression_helpers()
         self.emit_direct_validation()
         extra = ", releases=None" if settled_spill else ""
         self.emit(f"def _allocate_day(state, day, deferrals=None{extra}):")

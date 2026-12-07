@@ -1,21 +1,41 @@
 """
 
 Case                     Days  Compile sec    Solve sec  LP solves
-all_colorado_basin        365      195.973      405.268      24044
-cottonwood_2023           365        6.088       67.086      17688
-duchesne                   31        1.364        0.797        182
-duchesne_2026             365        1.461        7.018       1394
-ferron_2025               365        0.087        0.304          0
-fremont_2025              365        0.319        0.801          0
-green_2025                365        1.269        5.660       1304
-huntington_2025           365        0.612        2.705          0
-ogden_2025                365        0.373        0.677          0
-price_2023                365        1.173       10.148          0
-provo_2025                365        9.834       29.791       1515
-provo_2026_wcwepped       365      225.982      452.414      51048
-spanish_fork_2025         365        0.664        1.969          0
-uinta                      31        0.602        0.413          0
-weber_2025                365        2.362       11.466       1300
+all_colorado_basin        365      345.703      407.987      24044
+cottonwood_2023           365        7.370       67.090      17688
+duchesne                   31        1.463        1.578        182
+duchesne_2026             365        1.622        8.376       1394
+ferron_2025               365        0.097        0.291          0
+fremont_2025              365        0.271        0.875          0
+green_2025                365        1.276        6.243       1304
+huntington_2025           365        0.657        2.785          0
+ogden_2025                365        0.344        0.742          0
+price_2023                365        1.175       10.284          0
+provo_2025                365       10.850       30.685       1515
+provo_2026_wcwepped       365      202.242      183.790      51048
+spanish_fork_2025         365        0.316        0.814          0
+uinta                      31        0.289        0.216          0
+weber_2025                365        1.517        5.668       1300
+
+
+After 12/5 changes:
+Case                     Days  Compile sec    Solve sec  LP solves
+all_colorado_basin        365      350.873      421.596      24047
+cottonwood_2023           365        9.947       64.478      17688
+duchesne                   31        1.677        0.381          0
+duchesne_2026             365        1.916        3.733          0
+ferron_2025               365        0.148        0.350          0
+fremont_2025              365        0.423        0.867          0
+green_2025                365        1.418        2.900          0
+huntington_2025           365        0.871        2.894          0
+ogden_2025                365        0.417        0.693          0
+price_2023                365        1.516       11.107          0
+provo_2025                365       22.619       36.880       1515
+provo_2026_wcwepped       365      273.594      180.581      51048
+spanish_fork_2025         365        0.431        0.807          0
+uinta                      31        0.346        0.200          0
+weber_2025                365        1.693        2.001          0
+
 
 """
 
@@ -33,7 +53,7 @@ from ut_water_apportionment import (
     compile,
 )
 
-DEFAULT_TIMEOUT = 60 * 60
+DEFAULT_TIMEOUT = 60*60
 
 
 def _benchmark_worker(filepath: Path, use_lp: bool, result_queue: mp.Queue):
@@ -110,4 +130,4 @@ def main(filename_filter: str | None = None):
 
 if __name__ == "__main__":
     main()
-    #main('provo_2026_wcwepping.json')
+    #main('provo_2026_wcwepped.json')
