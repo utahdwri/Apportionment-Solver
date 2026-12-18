@@ -487,8 +487,18 @@ def _order_path(trxn: PathTrxn, graph: CheckedGraph) -> tuple[TrxnPathItem, ...]
 
     ordered: list[TrxnPathItem] = []
     zone = next(iter(roots))
+    visited = {zone}
+
     while zone in next_by_zone:
         zone, item = next_by_zone[zone]
+
+        if zone in visited:
+            raise ValueError(
+                f"Transaction {trxn.id!r} contains a loop: "
+                f"flow {item.flow_id!r} returns to zone {zone!r}."
+            )
+
+        visited.add(zone)
         ordered.append(item)
 
     if len(ordered) != len(trxn.path):
