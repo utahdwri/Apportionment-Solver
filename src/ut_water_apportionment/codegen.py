@@ -449,7 +449,7 @@ class PythonPlanEmitter:
         self.emit(_DAILY_READING_SOURCE)
         self.emit("")
 
-        self.emit("def _bind_day(state, series, index, day, balances, used):")
+        self.emit("def _bind_day(state, series, index, day, balances, used, dates):")
         for flow in graph.interzone_flows:
             from_slot = self.slot_ref(layout.loss_from_delivery[flow.id])
             to_slot = self.slot_ref(layout.loss_to_delivery[flow.id])
@@ -508,8 +508,9 @@ class PythonPlanEmitter:
         for flow_id in sorted(layout.boundary_natural_flow):
             amt_slot = self.slot_ref(layout.boundary_natural_flow[flow_id])
             act_slot = self.slot_ref(layout.boundary_natural_active[flow_id])
-            self.emit(f"    if day in EXTERNAL_NATURAL_FLOWS.get({flow_id!r}, {{}}):")
-            self.emit(f"        _bval = EXTERNAL_NATURAL_FLOWS[{flow_id!r}][day]")
+            key = f"dates[{checked.flow_lags[flow_id]}]"
+            self.emit(f"    if {key} in EXTERNAL_NATURAL_FLOWS.get({flow_id!r}, {{}}):")
+            self.emit(f"        _bval = EXTERNAL_NATURAL_FLOWS[{flow_id!r}][{key}]")
             self.emit(f"        if not isfinite(_bval): raise ValueError('Non-finite boundary flow for ' + {flow_id!r} + ' on ' + day)")
             self.emit(f"        {amt_slot} = _bval")
             self.emit(f"        {act_slot} = 1.0")
@@ -526,7 +527,9 @@ class PythonPlanEmitter:
                         f"    {self.slot_ref(layout.account_in_remaining[key])} = max(0.0, {_py_float(account.balance_ceiling)} - balances[{key!r}])"
                     )
 
-        self.emit("    _mmdd = day[5:7] + day[8:]")
+        # Resolve caps and activity against the first ordered leg's local
+        # date. Reuse the same date strings as the per-leg output rows.
+        first_lag = min(checked.flow_lags.values(), default=0)
         for txn in schedule.all_trxns:
             name = txn.id
             if isinstance(txn, PathTrxn) and txn.is_slack:
@@ -534,27 +537,36 @@ class PythonPlanEmitter:
             path = schedule.ordered_paths.get(name, ())
             is_group = isinstance(txn, TrxnGroup)
             empty_path = (not is_group) and (len(path) == 0)
+            lag = checked.transaction_lags.get(name)
+            local = f"dates[{lag}]" if lag is not None else "day"
             reset = (txn.cumulative_reset_before_MMDD or "").replace("-", "")
             lim_slot = self.slot_ref(layout.limits[name])
             ref_slot = self.slot_ref(layout.reference_cfs[name])
-            if reset:
-                self.emit(f"    if _mmdd == {reset!r}: used[{name!r}] = 0.0")
             if txn.cumulative_limit is not None:
+                # Earlier local dates supply context to other reaches. Start
+                # the requested period with its full cumulative allowance.
+                resets = []
+                if lag is not None and lag > first_lag:
+                    resets.append(f"{local} == BEGIN_DATE")
+                if reset:
+                    resets.append(f"{local}[5:7] + {local}[8:] == {reset!r}")
+                if resets:
+                    self.emit(f"    if {' or '.join(resets)}: used[{name!r}] = 0.0")
                 self.emit(f"    _cum_rem = max(0.0, {_py_float(txn.cumulative_limit)} - used.get({name!r}, 0.0))")
             else:
                 self.emit("    _cum_rem = None")
-            upper_expr = self._limit_expr_on_day(txn.upper_limit, "day")
-            call_expr = self._limit_expr_on_day(txn.call_limit, "day")
+            upper_expr = self._limit_expr_on_day(txn.upper_limit, local)
+            call_expr = self._limit_expr_on_day(txn.call_limit, local)
             self.emit(f"    _caps = [_c for _c in ({upper_expr}, {call_expr}, _cum_rem) if _c is not None]")
             self.emit("    _raw_cap = min(_caps, default=float('inf'))")
             inactive_cond = f"{empty_path!r}"
             if txn.beg_date:
-                inactive_cond += f" or day < {txn.beg_date!r}"
+                inactive_cond += f" or {local} < {txn.beg_date!r}"
             if txn.end_date:
-                inactive_cond += f" or day > {txn.end_date!r}"
+                inactive_cond += f" or {local} > {txn.end_date!r}"
             self.emit(f"    if {inactive_cond}: _raw_cap = 0.0")
             self.emit(f"    if isnan(_raw_cap) or _raw_cap < 0.0 or ({is_group!r} and not isfinite(_raw_cap)):")
-            self.emit(f"        raise ValueError('Invalid allocation limit for ' + {name!r} + ' on ' + day + ': ' + str(_raw_cap))")
+            self.emit(f"        raise ValueError('Invalid allocation limit for ' + {name!r} + ' on ' + {local} + ': ' + str(_raw_cap))")
             self.emit(f"    {ref_slot} = _raw_cap")
             self.emit(f"    {lim_slot} = min(_raw_cap, MAX_DAILY_APPORTIONMENT)")
 
@@ -1752,8 +1764,9 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("# " + "=" * 76)
         self.emit("def execute(*, check_priority=False):")
         self.emit("    first = date.fromisoformat(MEASUREMENT_BEGIN_DATE)")
-        self.emit("    current = date.fromisoformat(BEGIN_DATE)")
-        self.emit("    end = date.fromisoformat(END_DATE)")
+        period = self.checked.period
+        self.emit(f"    current = date.fromisoformat({period.execution_begin!r})")
+        self.emit(f"    end = date.fromisoformat({period.execution_end!r})")
         self.emit("    balances = dict(INITIAL_ACCOUNT_BALANCES)")
         self.emit("    used = {}")
         self.emit("    rows = []")
@@ -1765,7 +1778,9 @@ def _required_inflow(state, factor_slot, remaining):
         self.emit("    while current <= end:")
         self.emit("        day = current.isoformat()")
         self.emit(f"        state = [0.0] * {len(self.state_layout.slots)}")
-        self.emit("        _bind_day(state, DEFAULT_MEASUREMENTS, (current - first).days, day, balances, used)")
+        lag_map = ", ".join(f"{lag}: (current - timedelta(days={lag})).isoformat()" for lag in lags)
+        self.emit(f"        dates = {{{lag_map}}}")
+        self.emit("        _bind_day(state, DEFAULT_MEASUREMENTS, (current - first).days, day, balances, used, dates)")
         self.emit("        _initialize_natural_flow(state)")
         if self.state_layout.transactions:
             self.emit("        opening = state.copy() if check_priority else None")
@@ -1787,9 +1802,10 @@ def _required_inflow(state, factor_slot, remaining):
         if has_replay:
             extra = ", early_spill" if has_early_spill else ""
             self.emit(f"        lp_solves += _replay_spill(state, day, releases, opening, opportunities{extra})")
-        lag_map = ", ".join(f"{lag}: (current - timedelta(days={lag})).isoformat()" for lag in lags)
-        self.emit(f"        dates = {{{lag_map}}}")
         self.emit("        for row in _report_day(state, dates):")
+        if len(lags) > 1:
+            self.emit("            if not BEGIN_DATE <= row[0] <= END_DATE:")
+            self.emit("                continue")
         if lags and lags[-1]:
             self.emit("            if abs(row[3]) > 1e-12:")
             self.emit("                row = (*row[:4], row[3] > 0, row[5])")
@@ -2015,12 +2031,7 @@ def _required_inflow(state, factor_slot, remaining):
             self.emit(_LP_SOURCE)
             self.emit("")
 
-        lags = tuple(sorted({
-            int(self.checked.flow_lags[leg.flow_id])
-            for txn in self.checked.schedule.all_trxns
-            if isinstance(txn, PathTrxn)
-            for leg in txn.path
-        }))
+        lags = tuple(sorted(set(self.checked.flow_lags.values())))
         self.emit_execute_driver(lags, bool(replay), has_counterflow, bool(settled_spill))
         return "\n".join(self.lines)
 

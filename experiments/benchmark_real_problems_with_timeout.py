@@ -129,5 +129,5 @@ def main(filename_filter: str | None = None):
 
 
 if __name__ == "__main__":
-    main()
-    #main('provo_2026_wcwepped.json')
+    #main()
+    main('all-ucrb-new.json')

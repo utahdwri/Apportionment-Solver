@@ -1,4 +1,5 @@
 
+from .state import PeriodMeasPlan, plan_meas_period
 from .solver import solve, compile, CompileOptions
 from .models import (
     AccountingGraph,
@@ -24,6 +25,8 @@ from .models import (
 )
 
 __all__ = [
+    "PeriodMeasPlan",
+    "plan_meas_period",
     "solve",
     "compile",
     "CompileOptions",

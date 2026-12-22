@@ -3,6 +3,7 @@ from collections import deque
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import date, timedelta
 from math import inf, isclose
 from types import MappingProxyType
 
@@ -131,6 +132,8 @@ class CheckedInput:
     flow_lags: Mapping[str, int]
     balance_order: tuple[tuple[str, tuple[InterzoneFlow, ...]], ...]
     max_daily_apportionment: float
+    period: "PeriodMeasPlan"
+    transaction_lags: Mapping[str, int]
 
 
 @dataclass(frozen=True)
@@ -744,6 +747,100 @@ def _balance_order(
 # Public Pipeline Stage Builders
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class PeriodMeasPlan:
+    """Inclusive dates for a report in the local calendar of each flow."""
+
+    beg_date: str
+    end_date: str
+    execution_begin: str
+    execution_end: str
+    measurement_begin: str
+    measurement_end: str
+    zone_lags: Mapping[str, int]
+    flow_lags: Mapping[str, int]
+
+
+def plan_meas_period(
+    accounting_graph: AccountingGraph, beg_date: str, end_date: str
+) -> PeriodMeasPlan:
+    """Plan before fetching measurements. prev_days is a minimum lookback."""
+    return _plan_meas_period(_build_checked_graph(accounting_graph), beg_date, end_date)
+
+
+def _plan_meas_period(
+    graph: CheckedGraph, beg_date: str, end_date: str
+) -> PeriodMeasPlan:
+    begin, end = date.fromisoformat(beg_date), date.fromisoformat(end_date)
+    if end < begin:
+        raise ValueError("end_date precedes beg_date")
+
+    # Note: these are both dictionaries where the values are absolute time lags.
+    # EXECUTION_TIME = MEAS_TIME + LAG
+    zones, flows = _calculate_lags(graph)
+
+    # * Determine the execution period:
+    exe_beg = begin + timedelta(days=min(flows.values(), default=0))
+    exe_end = end + timedelta(days=max(flows.values(), default=0))
+
+    # * Determine the required measurement period.
+    storage_lags = [zones.get(z.id, 0) for z in graph.zones if z.storage_meas_ids]
+    lookback = max(
+        max(flows.values(), default=0),
+        max(storage_lags, default=-1) + 1 # consider storage separately because change in storage requires prev day
+    )
+    meas_beg = exe_beg - timedelta(days=lookback)
+    # Boundary flows use the same local dates as observations. Storage may
+    # have a smaller lag than any flow, so include it at the trailing edge.
+    newest_lag = min((*flows.values(), *storage_lags), default=0)
+    meas_end = exe_end - timedelta(days=newest_lag)
+    ids = {str(mid) for z in graph.zones for mid in z.storage_meas_ids}
+    for flow in graph.interzone_flows:
+        if flow.flow_type == FlowComponentsTypes.OBSERVATION:
+            ids.update(str(m.measurement_id) for m in flow.flow_measurements)
+        if flow.natural_flow_mode == NaturalFlowMode.SPECIFIED:
+            ids.update(str(m.measurement_id) for m in flow.nf_measurements)
+    return PeriodMeasPlan(
+        begin.isoformat(), end.isoformat(), exe_beg.isoformat(), exe_end.isoformat(),
+        meas_beg.isoformat(), meas_end.isoformat(), zones, flows,
+    )
+
+
+def _transaction_lags(
+    schedule: CheckedSchedule,
+    flow_lags: Mapping[str, int],
+) -> Mapping[str, int]:
+    """Use the first directed measurement, including its endpoint offset.
+
+    Groups with one shared start lag inherit it. A group spanning different
+    start dates gets the most downsteram lag.
+    """
+    starts: dict[str, set[int]] = {}
+    result: dict[str, int] = {}
+
+    # The checked schedule lists each parent before its children. Reversing it allows
+    # us to calculate the children first.
+    for txn in reversed(schedule.all_trxns):
+        if isinstance(txn, TrxnGroup):
+            lags = set()
+            for child in txn.children_trxns:
+                for lag in starts[child.id]:
+                    lags.add(lag)
+        else:
+            path = schedule.ordered_paths[txn.id]
+            lags = {flow_lags[path[0].flow_id]} if path else set()
+
+        starts[txn.id] = lags
+
+        # If every child has the same starting lag, that lag also applies to the parent.
+        if len(lags) == 1:
+            result[txn.id] = next(iter(lags))
+        elif len(lags) > 1:
+            result[txn.id] = min(lags)
+
+    return MappingProxyType(result)
+
+
 def validated_input(
     input: SolverInput,
     *,
@@ -756,7 +853,8 @@ def validated_input(
     graph = _build_checked_graph(input.accounting_graph)
     schedule = _build_checked_schedule(graph, input.txns)
     _validate_measurement_references(graph, input.measurements)
-    zone_lags, flow_lags = _calculate_lags(graph)
+    period = _plan_meas_period(graph, input.beg_date, input.end_date)
+    zone_lags, flow_lags = period.zone_lags, period.flow_lags
     balance_order = _balance_order(graph)
 
     unknown = input.external_natural_flows.keys() - graph.flows_by_id.keys()
@@ -764,6 +862,8 @@ def validated_input(
         raise ValueError(f"Unknown boundary natural flow IDs: {sorted(unknown)}")
 
     return CheckedInput(
+        period=period,
+        transaction_lags=_transaction_lags(schedule, flow_lags),
         beg_date=input.beg_date,
         end_date=input.end_date,
         measurement_begin=input.measurements.beg_date,

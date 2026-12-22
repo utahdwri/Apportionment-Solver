@@ -2670,6 +2670,97 @@ class CounterflowPriorityTests(unittest.TestCase):
         solve(problem, check_expected_values=True)
 
 
+class CounterflowPriorityTests(unittest.TestCase):
+
+    def test_group_child_inherits_counterflow_on_intermediate_flow(self):
+        """Reduced UCRB case for TRXN_10997 on April 1, 2026.
+
+        The fill and group have equal priority. Both reach 289 cfs before
+        the group hits the measured capacity of flow 334. Only 250 cfs
+        can come directly from storage, so 39 cfs must pass through flow
+        12 to reach flow 334. The fill can then increase to 335 cfs.
+
+        Flow 12 is the end of the fill path but an intermediate leg of
+        TRXN_5522. The child LP must retain the same release option that
+        made the parent award feasible. Net flow 12 is 335 + 39 - 137 = 237.
+
+        [ ] ---> [Storage] ---> [U]
+        [R]
+        [ ] ---> [D]
+
+        """
+        day = "2026-04-01"
+        problem = SolverInput(
+            beg_date=day,
+            end_date=day,
+            accounting_graph=AccountingGraph(
+                zones=[
+                    Zone("SYS", ZoneTypes.SYSTEM_GAIN_LOSS),
+                    Zone("R", ZoneTypes.STREAM),
+                    Zone("S", ZoneTypes.STORAGE),
+                    Zone("U", ZoneTypes.USE),
+                    Zone("D", ZoneTypes.USE),
+                ],
+                interzone_flows=[
+                    InterzoneFlow(
+                        "GAIN", "SYS", "R", bidirectional=True,
+                        flow_type=FlowComponentsTypes.FLOW_BALANCE_OF_DESTINATION_ZONE,
+                    ),
+                    InterzoneFlow(
+                        "12", "R", "S", bidirectional=True,
+                        flow_measurements=[FlowMeasurement("STORAGE_NET")],
+                    ),
+                    InterzoneFlow(
+                        "334", "S", "U",
+                        flow_measurements=[FlowMeasurement("GROUP_DELIVERY")],
+                    ),
+                    InterzoneFlow(
+                        "18", "R", "D",
+                        flow_measurements=[FlowMeasurement("DIVERSION")],
+                    ),
+                ],
+            ),
+            measurements=MeasurementCollection(
+                beg_date=day,
+                end_date=day,
+                series=[
+                    MeasurementSeries("STORAGE_NET", [237]),
+                    MeasurementSeries("GROUP_DELIVERY", [289]),
+                    MeasurementSeries("DIVERSION", [137]),
+                ],
+            ),
+            txns=[
+                PathTrxn(
+                    "TRXN_7121", priority=1, upper_limit=1000,
+                    path=[TrxnPathItem("12", expected_values=[335])],
+                ),
+                TrxnGroup(
+                    "TRXN_10997", priority=1, upper_limit=1000,
+                    children_trxns=[
+                        PathTrxn(
+                            "TRXN_5522", priority=1, upper_limit=1000,
+                            path=[
+                                TrxnPathItem("12", expected_values=[39]),
+                                TrxnPathItem("334", expected_values=[39]),
+                            ],
+                        ),
+                        PathTrxn(
+                            "TRXN_9564", priority=1, upper_limit=250,
+                            path=[TrxnPathItem("334", expected_values=[250])],
+                        ),
+                    ],
+                ),
+                PathTrxn(
+                    "TRXN_4704", priority=2, upper_limit=1000,
+                    path=[
+                        TrxnPathItem("12", factor=-1, expected_values=[-137]),
+                        TrxnPathItem("18", expected_values=[137]),
+                    ],
+                ),
+            ],
+        )
+        solve(problem, check_expected_values=True)
+
 
 
 if __name__ == "__main__":
