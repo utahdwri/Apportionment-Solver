@@ -11,6 +11,8 @@ from .function_blocks import (
 class BlockLP(ExpressionBlockLP):
     """An LP with the target increments that the solver commits to state."""
     updates: dict[str, dict[Slot, Scalar]] = field(default_factory=dict)
+    # Net measurement rows used to prove feasibility, including recursive witnesses.
+    net_directions: dict[str, frozenset[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

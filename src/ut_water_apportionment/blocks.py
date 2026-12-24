@@ -90,6 +90,7 @@ def build_priority_block_operations(
     previous = {tuple(op.kernel.model.updates): op for op in reuse}
 
     joint_groups = set()
+    net_by_rank: dict[tuple[float, ...], dict[str, frozenset[int]]] = {}
 
     # Loop through each priority in order.
     for block in _priority_blocks(scheduled):
@@ -123,9 +124,22 @@ def build_priority_block_operations(
         if joint and parent_award:
             joint_groups.update(group.id for group in groups)
 
-        # Set up the measured-direction guards.
         target_ids = tuple(txn.id for txn in block.trxns)
-        counterflow = joint or any(_counterflow_endpoints(target_ids, checked, slots))
+        # A peer of a group can activate a net row on a leg that is internal
+        # to a child path. Endpoint discovery alone will miss it in the child.
+        # Keep only rows still used by the unfinished routes in this branch.
+        parent_net = net_by_rank.get(block.priority_path[:-1])
+        inherited = {}
+        if parent_net:
+            inherited = {
+                leg.flow_id: parent_net[leg.flow_id]
+                for name in sorted(trxn_ids)
+                for leg in schedule.ordered_paths.get(name, ())
+                if leg.flow_id in parent_net
+            }
+        counterflow = joint or bool(inherited) or any(
+            _counterflow_endpoints(target_ids, checked, slots)
+        )
         # Group feasibility must respect the measured-direction restrictions
         # the child paths will face when the reservation is realized.
         guarded_ids = sorted(trxn_ids) if counterflow else ()
@@ -138,12 +152,31 @@ def build_priority_block_operations(
         ))
 
         # Build the model and choose whether to reuse it.
-        model = build_block_lp( checked, block, slots,
+        model = build_block_lp(checked, block, slots,
             counterflow=counterflow,
             include_group_endpoints=joint,
+            inherited_net=inherited,
             eligible=eligible,
         )
         normalize_flows = _counterflow_normalize_flows(block, checked) if counterflow else ()
+        if groups and model.net_directions:
+            net_by_rank[block.priority_path] = model.net_directions
+
+        # Keep the original directional residuals until the last child
+        # using an inherited row commits. The signed balance is updated
+        # immediately. Renormalizing early would turn a peer's outstanding
+        # obligation into free slack in the child's fixed residual variable.
+        if normalize_flows and (groups or inherited):
+            pending_flows = {
+                leg.flow_id
+                for name in trxn_ids.difference(target_ids)
+                for leg in schedule.ordered_paths.get(name, ())
+                if leg.flow_id in inherited or (
+                    leg.flow_id in model.net_directions
+                    and schedule.priority_paths[name][:len(block.priority_path)] == block.priority_path
+                )
+            }
+            normalize_flows = tuple(f for f in normalize_flows if f not in pending_flows)
 
         prior = previous.get(target_ids)
         if ( prior is not None
@@ -271,6 +304,7 @@ def build_block_lp(
         *,
         counterflow: bool = False,
         include_group_endpoints: bool = False,
+        inherited_net: dict[str, frozenset[int]] | None = None,
         eligible: set[str] | None = None,
     ) -> BlockLP:
     """Build the incremental LP used to allocate one priority block.
@@ -329,7 +363,9 @@ def build_block_lp(
     # Counterflow completion: identify the reservoir-edge net-flow rows that
     # need to be active. Both storage fills and releases may use real future
     # opposite-direction transactions as feasibility witnesses.
-    locked_flow_directions: dict[str, set[int]] = {}
+    locked_flow_directions: dict[str, set[int]] = {
+        flow_id: set(directions) for flow_id, directions in (inherited_net or {}).items()
+    }
     storage_outflow_directions: dict[str, set[int]] = {}
 
     # When a counterflow target entering a non-natural zone is justified by future
@@ -445,12 +481,12 @@ def build_block_lp(
     }
 
     counterflow_residual_variables: dict[tuple[str, int], str] = {}
+    combined_directions: dict[str, set[int]] = {}
     if counterflow:
         # Preserve any pre-existing signed reservoir residual as a fixed
         # feasibility witness.  This makes zero *additional* allocation
         # feasible on independent storage edges without allowing the residual
         # to become new counterflow capacity.
-        combined_directions: dict[str, set[int]] = {}
         for source in (locked_flow_directions, storage_outflow_directions):
             for flow_id, directions in source.items():
                 combined_directions.setdefault(flow_id, set()).update(directions)
@@ -816,7 +852,10 @@ def build_block_lp(
 
         updates[name] = effects
 
-    return BlockLP(variables, constraints, rule, updates)
+    return BlockLP(
+        variables, constraints, rule, updates,
+        net_directions={key: frozenset(value) for key, value in combined_directions.items()},
+    )
 
 
 def try_compile_direct_calculation(lp_model: BlockLP) -> DirectCalculationKernel | None:
